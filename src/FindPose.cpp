@@ -15,14 +15,24 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// Distancia de separacion (standoff) frente a la persona por defecto en metros.
+// Se sobrescribe con el parametro ROS "approach.person_distance_m".
+constexpr double kDefaultPersonStandoffM = 0.80;
+
 geometry_msgs::msg::PoseStamped
 navigationPoseFromPoint(const geometry_msgs::msg::PointStamped &point,
-                        double scale) {
+                        double standoff_m) {
   const double px = point.point.x;
   const double py = point.point.y;
+  const double dist = std::sqrt(px * px + py * py);
 
-  const double nav_x = px * scale;
-  const double nav_y = py * scale;
+  double nav_x = 0.0;
+  double nav_y = 0.0;
+  if (dist > standoff_m) {
+    const double ratio = (dist - standoff_m) / dist;
+    nav_x = px * ratio;
+    nav_y = py * ratio;
+  }
 
   const double yaw = std::atan2(py, px);
 
@@ -57,6 +67,10 @@ FindPose::FindPose(const rclcpp::Node::SharedPtr &node,
       customer_pose_map_(customer_pose_map) {
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(node_->get_clock());
   tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
+  if (!node_->has_parameter("approach.person_distance_m")) {
+    node_->declare_parameter<double>("approach.person_distance_m",
+                                     kDefaultPersonStandoffM);
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -113,7 +127,11 @@ Result FindPose::run(const std::string &argument,
       std::this_thread::sleep_for(1500ms);
 
       publishFeedback(gh, FindPoseState::UPDATING, out_direction);
-      const auto nav = navigationPoseFromPoint(out_point, 0.95);
+      const double person_standoff_m =
+          node_->has_parameter("approach.person_distance_m")
+              ? node_->get_parameter("approach.person_distance_m").as_double()
+              : kDefaultPersonStandoffM;
+      const auto nav = navigationPoseFromPoint(out_point, person_standoff_m);
 
       RCLCPP_INFO(
       node_->get_logger(),

@@ -88,43 +88,25 @@ Result FindObject::run(const std::string &argument,
 
       if (vision_->GetOwlPose(owl_query, object_pose, object_nav,
                               detected_name)) {
-        publishFeedback(gh, FindObjectState::LOOKING_AT_TARGET, detected_name);
+        RCLCPP_INFO(
+            node_->get_logger(),
+            "[FindObject] Detected '%s' (query='%s') at scan pose (pan=%.2f, tilt=%.2f): "
+            "manip=[%.3f, %.3f, %.3f] nav=[%.3f, %.3f]",
+            detected_name.c_str(), owl_query.c_str(), pan, tilt,
+            object_pose.pose.position.x, object_pose.pose.position.y,
+            object_pose.pose.position.z, object_nav.pose.position.x,
+            object_nav.pose.position.y);
 
-        for (int i = 0; i < 6; ++i) {
-          hardware_->LookAt(object_pose);
-          std::this_thread::sleep_for(20ms);
-        }
-
-        std::this_thread::sleep_for(5000ms);
-
-        geometry_msgs::msg::PoseStamped centered_object_pose,
-            centered_object_nav;
-        std::string centered_detected_name;
-        std::string final_detected_name = detected_name;
-
+        // Save the pose obtained at the calibrated MoveHead(pan, tilt) scan
+        // pose where TF matches the physical head joints. Do not overwrite it
+        // after LookAt, because LookAt moves the head via goal_pose without
+        // updating the TF pan/tilt used by BboxToPose.
         publishFeedback(gh, FindObjectState::UPDATING, detected_name);
         updateObjectState(query_name, object_index, detected_name,
                           object_pose, object_nav);
 
-        publishFeedback(gh, FindObjectState::DETECTING,
-                        detected_name + "_centered");
-
-        if (refreshCenteredObjectPose(owl_query, centered_object_pose,
-                                       centered_object_nav,
-                                       centered_detected_name, gh)) {
-          final_detected_name = centered_detected_name.empty()
-                                    ? detected_name
-                                    : centered_detected_name;
-          publishFeedback(gh, FindObjectState::UPDATING, final_detected_name);
-          updateObjectState(query_name, object_index, final_detected_name,
-                            centered_object_pose, centered_object_nav);
-        } else { 
-
-          RCLCPP_INFO(node_->get_logger(), "[FindObject] centered_pose_not_found");
-        }
-
-        publishFeedback(gh, FindObjectState::SUCCESS, final_detected_name);
-        return {true, "SUCCESS", final_detected_name + "_found"};
+        publishFeedback(gh, FindObjectState::SUCCESS, detected_name);
+        return {true, "SUCCESS", detected_name + "_found"};
       }
     }
   }
@@ -213,11 +195,19 @@ void FindObject::updateObjectState(
   const auto &nq = nav.pose.orientation;
   nlohmann::json navigation = {np.x, np.y, np.z, nq.x, nq.y, nq.z, nq.w};
 
-  knowledge_->update_world_state(category, index, "name", name);
-  knowledge_->update_world_state(category, index, "manipulation",
-                                 manipulation.dump());
-  knowledge_->update_world_state(category, index, "navigation",
-                                 navigation.dump());
+  const bool ok_name =
+      knowledge_->update_world_state(category, index, "name", name);
+  const bool ok_manip = knowledge_->update_world_state(
+      category, index, "manipulation", manipulation.dump());
+  const bool ok_nav = knowledge_->update_world_state(
+      category, index, "navigation", navigation.dump());
+
+  if (!ok_name || !ok_manip || !ok_nav) {
+    RCLCPP_ERROR(
+        node_->get_logger(),
+        "[FindObject] Failed to update world_state for '%s_%s' (name=%d manip=%d nav=%d)",
+        category.c_str(), index.c_str(), ok_name, ok_manip, ok_nav);
+  }
 }
 
 // ─────────────────────────────────────────────────────────────

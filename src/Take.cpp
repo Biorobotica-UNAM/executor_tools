@@ -218,11 +218,17 @@ Result Take::run(
     }
 
     if (x_coord > x_high_limit || x_coord < x_low_limit) {
+        RCLCPP_WARN(node_->get_logger(),
+            "[take] Pose X out of range: x=%.3f (limits=[%.3f, %.3f]), y=%.3f",
+            x_coord, x_low_limit, x_high_limit, y_coord);
         publishFeedback(gh, TakeState::FAILED, "pose_out_of_range");
         return {false, "FAILED", "pose_out_of_range"};
     }
 
     if (abs_y_coord > y_high_limit || abs_y_coord < y_low_limit) {
+        RCLCPP_WARN(node_->get_logger(),
+            "[take] Pose Y out of range: |y|=%.3f (y=%.3f, limits=[%.3f, %.3f]), x=%.3f",
+            abs_y_coord, y_coord, y_low_limit, y_high_limit, x_coord);
         publishFeedback(gh, TakeState::FAILED, "pose_out_of_range");
         return {false, "FAILED", "pose_out_of_range"};
     }

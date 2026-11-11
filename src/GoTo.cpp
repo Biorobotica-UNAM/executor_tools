@@ -23,6 +23,7 @@ Result GoTo::run(const std::string&                 location_name,
 
 	// ── MOVING_TORSO ─────────────────────────────────────
     publishFeedback(gh, GoToState::MOVING_TORSO);
+    hardware_->MoveHead({0.0, 0.0}, std::chrono::seconds(2));
     bool torso_moved = hardware_->MoveTorso(0.3);
     if (!torso_moved) {
         RCLCPP_WARN(node_->get_logger(),

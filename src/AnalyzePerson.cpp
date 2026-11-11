@@ -52,18 +52,29 @@ std::vector<std::string> splitUnderscore(const std::string &value) {
   return parts;
 }
 
+constexpr double kDefaultPersonStandoffM = 0.80;
+
 geometry_msgs::msg::PoseStamped
 navigationPoseFromPoint(const geometry_msgs::msg::PointStamped &point,
-                        double scale) {
+                        double standoff_m) {
   const double px = point.point.x;
   const double py = point.point.y;
+  const double dist = std::sqrt(px * px + py * py);
+
+  double nav_x = 0.0;
+  double nav_y = 0.0;
+  if (dist > standoff_m) {
+    const double ratio = (dist - standoff_m) / dist;
+    nav_x = px * ratio;
+    nav_y = py * ratio;
+  }
 
   const double yaw = std::atan2(py, px);
 
   geometry_msgs::msg::PoseStamped nav;
   nav.header = point.header;
-  nav.pose.position.x = px * scale;
-  nav.pose.position.y = py * scale;
+  nav.pose.position.x = nav_x;
+  nav.pose.position.y = nav_y;
   nav.pose.position.z = 0.0;
   nav.pose.orientation.x = 0.0;
   nav.pose.orientation.y = 0.0;
@@ -119,6 +130,10 @@ AnalyzePerson::AnalyzePerson(const rclcpp::Node::SharedPtr &node,
                              const std::shared_ptr<Vision> &vision,
                              const std::shared_ptr<Knowledge> &knowledge)
     : node_(node), hardware_(hardware), vision_(vision), knowledge_(knowledge) {
+  if (!node_->has_parameter("approach.person_distance_m")) {
+    node_->declare_parameter<double>("approach.person_distance_m",
+                                     kDefaultPersonStandoffM);
+  }
 }
 
 Result AnalyzePerson::run(const std::string &argument,
@@ -323,8 +338,13 @@ bool AnalyzePerson::updateUserNavigation(
     std::string &out_msg) {
   geometry_msgs::msg::PoseStamped nav;
 
+  const double person_standoff_m =
+      node_->has_parameter("approach.person_distance_m")
+          ? node_->get_parameter("approach.person_distance_m").as_double()
+          : kDefaultPersonStandoffM;
+
   if (has_point) {
-    nav = navigationPoseFromPoint(point, 0.95);
+    nav = navigationPoseFromPoint(point, person_standoff_m);
   } else {
     if (detections.empty()) {
       out_msg = "person_pose_failed_no_detection_bbox";
@@ -338,7 +358,8 @@ bool AnalyzePerson::updateUserNavigation(
         });
 
     geometry_msgs::msg::PoseStamped pose;
-    if (!vision_->DetectionToNavPose(*best_detection, pose, nav)) {
+    if (!vision_->DetectionToNavPose(*best_detection, pose, nav, 5s,
+                                     person_standoff_m)) {
       out_msg = "person_pose_failed_bbox_to_pose";
       return false;
     }

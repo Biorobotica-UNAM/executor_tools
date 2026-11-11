@@ -19,6 +19,7 @@
 #include <algorithm> 
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <string>
 
@@ -44,6 +45,73 @@ std::string currentDayOfWeekUtterance() {
     }
 
     return std::string("Today is ") + kDays[day_index] + ".";
+}
+
+// Local time shifted by `day_offset` days (0 = today, 1 = tomorrow).
+bool localTimeWithOffset(int day_offset, std::tm & out) {
+    std::time_t t = std::chrono::system_clock::to_time_t(
+        std::chrono::system_clock::now()) + static_cast<std::time_t>(day_offset) * 86400;
+    return localtime_r(&t, &out) != nullptr;
+}
+
+std::string ordinal(int n) {
+    const int mod100 = n % 100;
+    const char * suffix = "th";
+    if (mod100 < 11 || mod100 > 13) {
+        switch (n % 10) {
+            case 1: suffix = "st"; break;
+            case 2: suffix = "nd"; break;
+            case 3: suffix = "rd"; break;
+            default: break;
+        }
+    }
+    return std::to_string(n) + suffix;
+}
+
+std::string dateUtterance(const char * prefix, int day_offset) {
+    static constexpr std::array<const char*, 7> kDays = {
+        "Sunday", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday"
+    };
+    static constexpr std::array<const char*, 12> kMonths = {
+        "January", "February", "March", "April", "May", "June", "July",
+        "August", "September", "October", "November", "December"
+    };
+    std::tm tm{};
+    if (!localTimeWithOffset(day_offset, tm)) {
+        return "I could not determine the date.";
+    }
+    return std::string(prefix) + kDays[tm.tm_wday] + ", " +
+           kMonths[tm.tm_mon] + " " + ordinal(tm.tm_mday) + ".";
+}
+
+// Phrases whose content depends on the clock cannot live in the YAML.
+// Returns an empty string when `phrase_key` is not one of them.
+std::string dynamicTimeUtterance(const std::string & phrase_key) {
+    if (phrase_key == "day_today") {
+        return dateUtterance("Today is ", 0);
+    }
+    if (phrase_key == "day_tomorrow") {
+        return dateUtterance("Tomorrow is ", 1);
+    }
+    if (phrase_key == "day_of_month") {
+        std::tm tm{};
+        if (!localTimeWithOffset(0, tm)) {
+            return "I could not determine the day of the month.";
+        }
+        return "Today is the " + ordinal(tm.tm_mday) + " of the month.";
+    }
+    if (phrase_key == "current_time") {
+        std::tm tm{};
+        if (!localTimeWithOffset(0, tm)) {
+            return "I could not determine the time.";
+        }
+        const int hour12 = (tm.tm_hour % 12 == 0) ? 12 : tm.tm_hour % 12;
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%d:%02d", hour12, tm.tm_min);
+        return std::string("The time is ") + buf + (tm.tm_hour < 12 ? " AM." : " PM.");
+    }
+    return "";
 }
 
 std::string followToDestinationUtterance(const std::string& phrase_key) {
@@ -91,6 +159,8 @@ Result Say::run(const std::string&                 phrase_key,
         utterance = currentDayOfWeekUtterance();
     } else if (phrase_key.rfind(kFollowToPrefix, 0U) == 0U) {
         utterance = followToDestinationUtterance(phrase_key);
+    } else if (const std::string dyn = dynamicTimeUtterance(phrase_key); !dyn.empty()) {
+        utterance = dyn;
     } else {
         utterance = knowledge_->get_phrase(phrase_key, "");
     }

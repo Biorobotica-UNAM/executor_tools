@@ -132,6 +132,7 @@ nlohmann::json resolveTargetNavigation(
     std::string &id,
     const std::shared_ptr<Knowledge> &knowledge,
     const std::shared_ptr<Vision> &vision,
+    const std::shared_ptr<Hardware> &hardware,
     const rclcpp::Logger &logger) {
     parseTargetArgument(argument, category, id);
 
@@ -191,8 +192,12 @@ nlohmann::json resolveTargetNavigation(
         if (isPersonCategory(category)) {
             RCLCPP_WARN(
                 logger,
-                "[Approach] No valid pose in Knowledge for '%s'; attempting direct visual person detection...",
+                "[Approach] No valid pose in Knowledge for '%s'; raising head and attempting direct visual person detection...",
                 argument.c_str());
+            if (hardware) {
+                hardware->MoveHead({0.0, -0.15}, 3s);
+                std::this_thread::sleep_for(300ms);
+            }
             Vision::PersonDetection det;
             if (vision->DetectPersonPose(det) && det.success) {
                 nav_array = poseToJsonArray(det.nav.pose);
@@ -287,16 +292,40 @@ Approach::Approach(const rclcpp::Node::SharedPtr &node,
         return node_->get_parameter(name).as_double();
     };
 
+    auto declare_or_get_string = [this](const std::string &name,
+                                        const std::string &default_value) {
+        if (!node_->has_parameter(name)) {
+            node_->declare_parameter<std::string>(name, default_value);
+        }
+        return node_->get_parameter(name).as_string();
+    };
+
+    auto declare_or_get_bool = [this](const std::string &name,
+                                      bool default_value) {
+        if (!node_->has_parameter(name)) {
+            node_->declare_parameter<bool>(name, default_value);
+        }
+        return node_->get_parameter(name).as_bool();
+    };
+
     object_lateral_offset_m_ =
-        declare_or_get_double("approach.object_lateral_offset_m", 0.15);
+        declare_or_get_double("approach.object_lateral_offset_m", 0.18);
     centered_y_threshold_m_ =
-        declare_or_get_double("approach.centered_y_threshold_m", 0.08);
+        declare_or_get_double("approach.centered_y_threshold_m", 0.15);
+    person_distance_m_ =
+        declare_or_get_double("approach.person_distance_m", 0.80);
     person_partial_distance_m_ =
         declare_or_get_double("approach.person_partial_distance_m", 2.5);
     person_partial_min_remaining_m_ =
-        declare_or_get_double("approach.person_partial_min_remaining_m", 0.75);
+        declare_or_get_double("approach.person_partial_min_remaining_m", person_distance_m_);
     person_partial_timeout_s_ =
         declare_or_get_double("approach.person_partial_timeout_s", 45.0);
+    preferred_arm_ =
+        declare_or_get_string("approach.preferred_arm", "closest");
+    enable_right_arm_ =
+        declare_or_get_bool("approach.enable_right_arm", true);
+    enable_left_arm_ =
+        declare_or_get_bool("approach.enable_left_arm", true);
 }
 
 // =========================================================
@@ -316,7 +345,7 @@ Result Approach::run(const std::string &argument,
   std::string category = "";
   std::string id = "";
   nlohmann::json nav_array = resolveTargetNavigation(
-      argument, category, id, knowledge_, vision_, node_->get_logger());
+      argument, category, id, knowledge_, vision_, hardware_, node_->get_logger());
 
   if (!isValidNavigationArray(nav_array)) {
       RCLCPP_ERROR(node_->get_logger(), 
@@ -329,7 +358,7 @@ Result Approach::run(const std::string &argument,
   // ── STEP 3: CONSTRUCCIÓN DEL MENSAJE LOCAL (base_link) ────────
   geometry_msgs::msg::PoseStamped local_pose;
   local_pose.header.frame_id = "base_link";
-  local_pose.header.stamp = node_->now();
+  local_pose.header.stamp = rclcpp::Time(0);
 
   geometry_msgs::msg::PoseStamped global_pose;
   try {
@@ -360,7 +389,8 @@ Result Approach::run(const std::string &argument,
 
   // ── STEP 4: TRANSFORMACIÓN A MAPA PARA NAVEGACIÓN ─────────────
   try {
-      global_pose = tf_buffer_->transform(local_pose, "map", 200ms);
+      global_pose = tf_buffer_->transform(local_pose, "map", 500ms);
+      global_pose.header.stamp = node_->now();
   } catch (const tf2::TransformException &ex) {
       RCLCPP_ERROR(node_->get_logger(), "[Approach] TF translation crashed: %s", ex.what());
       publishFeedback(gh, ApproachState::FAILED, "tf_transform_error");
@@ -369,7 +399,7 @@ Result Approach::run(const std::string &argument,
 
   try {
       auto map_pose_now = global_pose;
-      map_pose_now.header.stamp = node_->now();
+      map_pose_now.header.stamp = rclcpp::Time(0);
       const auto base_roundtrip =
           tf_buffer_->transform(map_pose_now, "base_link", 200ms);
       const double roundtrip_dx =
@@ -428,17 +458,52 @@ Result Approach::run(const std::string &argument,
 
   const bool is_person_target = isPersonCategory(category);
   const bool is_safe_drop_target = category == "safe_drop";
-  // Para persona, global_pose ya tiene un offset de 0.70m frente a la persona
-  // (NavPose(pose, 0.70)), por lo que una tolerancia de 0.15m al goal deja al
-  // robot a ~0.80m reales de la persona.
+  const bool is_object_target = isObjectTarget(category, id);
+
+  geometry_msgs::msg::PoseStamped global_manip_pose;
+  bool has_global_manip_pose = false;
+  if (is_object_target && knowledge_) {
+      const auto manip_array = knowledge_->get_world_state(category, id, "manipulation");
+      if (isValidNavigationArray(manip_array)) {
+          geometry_msgs::msg::PoseStamped local_manip;
+          local_manip.header.frame_id = "base_link";
+          local_manip.header.stamp = rclcpp::Time(0);
+          local_manip.pose.position.x = manip_array[0].get<double>();
+          local_manip.pose.position.y = manip_array[1].get<double>();
+          local_manip.pose.position.z = manip_array[2].get<double>();
+          local_manip.pose.orientation.x = manip_array[3].get<double>();
+          local_manip.pose.orientation.y = manip_array[4].get<double>();
+          local_manip.pose.orientation.z = manip_array[5].get<double>();
+          local_manip.pose.orientation.w = manip_array[6].get<double>();
+          try {
+              global_manip_pose = tf_buffer_->transform(local_manip, "map", 500ms);
+              global_manip_pose.header.stamp = node_->now();
+              has_global_manip_pose = true;
+          } catch (const tf2::TransformException &ex) {
+              RCLCPP_WARN(node_->get_logger(),
+                          "[Approach] Could not transform initial object manipulation pose to map: %s",
+                          ex.what());
+          }
+      }
+  }
+
+  // Para persona, global_pose ya tiene el offset de approach.person_distance_m (default 0.80m)
+  // frente a la persona (NavPose(pose, person_distance_m)), por lo que una tolerancia de 0.20m
+  // al goal deja al robot cerca de la distancia configurada sin invadir su espacio.
+  // Para objetos y safe_drop, el goal de navegacion ya tiene offset de 0.30m,
+  // por lo que usamos 0.08m para evitar salir inmediatamente por TF fallback sin avanzar en X.
   const double kArrivalTolerance =
-      is_person_target ? 0.15 : (is_safe_drop_target ? 0.08 : 0.35);
+      is_person_target
+          ? 0.20
+          : ((is_safe_drop_target || is_object_target) ? 0.08 : 0.35);
 
   geometry_msgs::msg::PoseStamped odom_goal_pose;
   bool has_odom_goal = false;
   if (is_person_target) {
       try {
-          odom_goal_pose = tf_buffer_->transform(local_pose, "odom", 200ms);
+          local_pose.header.stamp = rclcpp::Time(0);
+          odom_goal_pose = tf_buffer_->transform(local_pose, "odom", 500ms);
+          odom_goal_pose.header.stamp = node_->now();
           has_odom_goal = true;
       } catch (const tf2::TransformException &ex) {
           RCLCPP_WARN(node_->get_logger(),
@@ -452,11 +517,11 @@ Result Approach::run(const std::string &argument,
   if (is_person_target && initial_local_distance <= kArrivalTolerance) {
       RCLCPP_INFO(
           node_->get_logger(),
-          "[Approach] Person target '%s' already within arrival tolerance (%.3f m <= %.3f m); orienting in place.",
+          "[Approach] Target person '%s' already within arrival tolerance (%.3f m <= %.3f m); approach not needed, orienting in place.",
           argument.c_str(), initial_local_distance, kArrivalTolerance);
       std::string orient_detail;
       confirmAndOrientToPerson(category, id, global_pose, gh, false, orient_detail);
-      std::string detail = "already_within_person_tolerance";
+      std::string detail = "already_within_person_tolerance; approach_not_needed_already_close";
       if (!orient_detail.empty()) {
           detail += "; " + orient_detail;
       }
@@ -530,7 +595,7 @@ Result Approach::run(const std::string &argument,
                       return {true, "SUCCESS", detail};
                   }
 	              std::string final_correction_detail;
-	              if (!applySafeDropFinalCorrection(category, global_pose, gh,
+	              if (!applySafeDropFinalCorrection(category, id, global_pose, gh,
 	                                                final_correction_detail)) {
 	                  return {false, "FAILED", final_correction_detail};
 	              }
@@ -538,12 +603,35 @@ Result Approach::run(const std::string &argument,
 	                  detail += "; " + final_correction_detail;
 	              }
 	              std::string lateral_detail;
-	              if (!applyObjectLateralAdjustment(category, id, local_pose, gh,
+	              if (!applyObjectLateralAdjustment(category, id, global_pose, gh,
 	                                                lateral_detail)) {
 	                  return {false, "FAILED", lateral_detail};
 	              }
               if (!lateral_detail.empty()) {
                   detail += "; " + lateral_detail;
+              }
+              if (is_object_target && has_global_manip_pose && knowledge_) {
+                  try {
+                      auto map_manip_now = global_manip_pose;
+                      map_manip_now.header.stamp = rclcpp::Time(0);
+                      const auto updated_manip_base =
+                          tf_buffer_->transform(map_manip_now, "base_link", 200ms);
+                      const auto updated_json = poseToJsonArray(updated_manip_base.pose);
+                      knowledge_->update_world_state(
+                          category, id.empty() ? "last" : id, "manipulation",
+                          updated_json.dump());
+                      RCLCPP_INFO(
+                          node_->get_logger(),
+                          "[Approach] Updated object manipulation pose in base_link after approach: x=%.3f y=%.3f z=%.3f",
+                          updated_manip_base.pose.position.x,
+                          updated_manip_base.pose.position.y,
+                          updated_manip_base.pose.position.z);
+                  } catch (const tf2::TransformException &ex) {
+                      RCLCPP_WARN(
+                          node_->get_logger(),
+                          "[Approach] Could not update object manipulation pose in Knowledge: %s",
+                          ex.what());
+                  }
               }
               publishFeedback(gh, ApproachState::SUCCESS, detail);
               return {true, "SUCCESS", detail};
@@ -592,7 +680,7 @@ Result Approach::run(const std::string &argument,
                                : distance_to_goal;
 
           auto map_pose_now = global_pose;
-          map_pose_now.header.stamp = node_->now();
+          map_pose_now.header.stamp = rclcpp::Time(0);
           const auto target_in_base =
               tf_buffer_->transform(map_pose_now, "base_link", 50ms);
           const double base_projected_distance =
@@ -694,13 +782,44 @@ Result Approach::run(const std::string &argument,
                   publishFeedback(gh, ApproachState::SUCCESS, detail);
                   return {true, "SUCCESS", detail};
               }
+              std::string final_correction_detail;
+              if (!applySafeDropFinalCorrection(category, id, global_pose, gh,
+                                                final_correction_detail)) {
+                  return {false, "FAILED", final_correction_detail};
+              }
+              if (!final_correction_detail.empty()) {
+                  detail += "; " + final_correction_detail;
+              }
               std::string lateral_detail;
-              if (!applyObjectLateralAdjustment(category, id, local_pose, gh,
+              if (!applyObjectLateralAdjustment(category, id, global_pose, gh,
                                                 lateral_detail)) {
                   return {false, "FAILED", lateral_detail};
               }
               if (!lateral_detail.empty()) {
                   detail += "; " + lateral_detail;
+              }
+              if (is_object_target && has_global_manip_pose && knowledge_) {
+                  try {
+                      auto map_manip_now = global_manip_pose;
+                      map_manip_now.header.stamp = rclcpp::Time(0);
+                      const auto updated_manip_base =
+                          tf_buffer_->transform(map_manip_now, "base_link", 200ms);
+                      const auto updated_json = poseToJsonArray(updated_manip_base.pose);
+                      knowledge_->update_world_state(
+                          category, id.empty() ? "last" : id, "manipulation",
+                          updated_json.dump());
+                      RCLCPP_INFO(
+                          node_->get_logger(),
+                          "[Approach] Updated object manipulation pose in base_link after approach: x=%.3f y=%.3f z=%.3f",
+                          updated_manip_base.pose.position.x,
+                          updated_manip_base.pose.position.y,
+                          updated_manip_base.pose.position.z);
+                  } catch (const tf2::TransformException &ex) {
+                      RCLCPP_WARN(
+                          node_->get_logger(),
+                          "[Approach] Could not update object manipulation pose in Knowledge: %s",
+                          ex.what());
+                  }
               }
               publishFeedback(gh, ApproachState::SUCCESS, detail);
               return {true, "SUCCESS", detail};
@@ -754,7 +873,7 @@ Result Approach::runPartial(const std::string &argument,
   publishFeedback(gh, ApproachState::LOADING, argument);
 
   const nlohmann::json nav_array = resolveTargetNavigation(
-      argument, category, id, knowledge_, vision_, node_->get_logger());
+      argument, category, id, knowledge_, vision_, hardware_, node_->get_logger());
   if (!isValidNavigationArray(nav_array)) {
       publishFeedback(gh, ApproachState::FAILED, "invalid_knowledge_data");
       return {false, "FAILED", "invalid_knowledge_data"};
@@ -780,6 +899,11 @@ Result Approach::runPartial(const std::string &argument,
       return {false, "FAILED", "invalid_knowledge_data"};
   }
 
+  if (node_->has_parameter("approach.person_partial_min_remaining_m")) {
+      person_partial_min_remaining_m_ =
+          node_->get_parameter("approach.person_partial_min_remaining_m").as_double();
+  }
+
   const double target_distance =
       std::sqrt(target_local_pose.pose.position.x *
                     target_local_pose.pose.position.x +
@@ -787,8 +911,8 @@ Result Approach::runPartial(const std::string &argument,
                     target_local_pose.pose.position.y);
 
   if (target_distance <= person_partial_min_remaining_m_) {
-      publishFeedback(gh, ApproachState::SUCCESS, "partial_goal_already_close");
-      return {true, "SUCCESS", "partial_goal_already_close"};
+      publishFeedback(gh, ApproachState::SUCCESS, "partial_goal_already_close; approach_not_needed_already_close");
+      return {true, "SUCCESS", "partial_goal_already_close; approach_not_needed_already_close"};
   }
 
   const double partial_distance =
@@ -796,8 +920,8 @@ Result Approach::runPartial(const std::string &argument,
                std::max(0.0, target_distance - person_partial_min_remaining_m_));
 
   if (partial_distance <= 0.0) {
-      publishFeedback(gh, ApproachState::SUCCESS, "partial_goal_already_close");
-      return {true, "SUCCESS", "partial_goal_already_close"};
+      publishFeedback(gh, ApproachState::SUCCESS, "partial_goal_already_close; approach_not_needed_already_close");
+      return {true, "SUCCESS", "partial_goal_already_close; approach_not_needed_already_close"};
   }
 
   geometry_msgs::msg::PoseStamped partial_local_pose = target_local_pose;
@@ -805,11 +929,12 @@ Result Approach::runPartial(const std::string &argument,
   partial_local_pose.pose.position.x = target_local_pose.pose.position.x * ratio;
   partial_local_pose.pose.position.y = target_local_pose.pose.position.y * ratio;
   partial_local_pose.pose.position.z = 0.0;
-  partial_local_pose.header.stamp = node_->now();
+  partial_local_pose.header.stamp = rclcpp::Time(0);
 
   geometry_msgs::msg::PoseStamped partial_global_pose;
   try {
-      partial_global_pose = tf_buffer_->transform(partial_local_pose, "map", 200ms);
+      partial_global_pose = tf_buffer_->transform(partial_local_pose, "map", 500ms);
+      partial_global_pose.header.stamp = node_->now();
   } catch (const tf2::TransformException &ex) {
       RCLCPP_ERROR(node_->get_logger(),
                    "[Approach] Partial TF translation crashed: %s",
@@ -1018,7 +1143,7 @@ bool Approach::isObjectTarget(const std::string &category,
 bool Approach::applyObjectLateralAdjustment(
     const std::string &category,
     const std::string &id,
-    const geometry_msgs::msg::PoseStamped &local_pose,
+    const geometry_msgs::msg::PoseStamped &global_pose,
     const std::shared_ptr<GoalHandle> &gh,
     std::string &detail) {
     detail.clear();
@@ -1027,7 +1152,28 @@ bool Approach::applyObjectLateralAdjustment(
         return true;
     }
 
-    const double target_y = local_pose.pose.position.y;
+    const bool is_drop_target = category == "safe_drop";
+    double target_y = 0.0;
+    try {
+        auto map_pose_now = global_pose;
+        map_pose_now.header.stamp = rclcpp::Time(0);
+        const auto target_in_base =
+            tf_buffer_->transform(map_pose_now, "base_link", 200ms);
+        target_y = target_in_base.pose.position.y;
+    } catch (const tf2::TransformException &ex) {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[Approach] Lateral adjustment TF lookup failed (%s); falling back to initial pose",
+                    ex.what());
+        if (!is_drop_target) {
+            const auto manipulation =
+                knowledge_->get_world_state(category, id, "manipulation");
+            if (manipulation.is_array() && manipulation.size() >= 2 &&
+                manipulation[1].is_number()) {
+                target_y = manipulation[1].get<double>();
+            }
+        }
+    }
+
     if (std::abs(target_y) > centered_y_threshold_m_) {
         detail = "object_lateral_adjustment_skipped_not_centered";
         RCLCPP_INFO(node_->get_logger(),
@@ -1058,7 +1204,6 @@ bool Approach::applyObjectLateralAdjustment(
     const bool right_occupied = !right_free;
     const bool left_occupied = !left_free;
 
-    const bool is_drop_target = category == "safe_drop";
     bool use_right_hand = false;
     bool drop_context_selected = false;
     const char *selection_reason = "free hand";
@@ -1135,20 +1280,64 @@ bool Approach::applyObjectLateralAdjustment(
             use_right_hand = right_occupied;
         }
     } else {
-        if (!right_free && !left_free) {
-            detail = "object_lateral_adjustment_skipped_no_free_hand";
+        if (node_->has_parameter("approach.preferred_arm")) {
+            preferred_arm_ = node_->get_parameter("approach.preferred_arm").as_string();
+        }
+        if (node_->has_parameter("approach.enable_right_arm")) {
+            enable_right_arm_ = node_->get_parameter("approach.enable_right_arm").as_bool();
+        }
+        if (node_->has_parameter("approach.enable_left_arm")) {
+            enable_left_arm_ = node_->get_parameter("approach.enable_left_arm").as_bool();
+        }
+
+        const bool right_available = right_free && enable_right_arm_;
+        const bool left_available = left_free && enable_left_arm_;
+
+        if (!right_available && !left_available) {
+            detail = "object_lateral_adjustment_skipped_no_available_hand";
             RCLCPP_WARN(node_->get_logger(),
-                        "[Approach] Object lateral adjustment skipped: no free hand");
+                        "[Approach] Object lateral adjustment skipped: no free/available hand");
             publishFeedback(gh, ApproachState::APPROACHING, detail);
             return true;
         }
-        use_right_hand = right_free;
+
+        if (right_available && left_available) {
+            if (preferred_arm_ == "left") {
+                use_right_hand = false;
+                selection_reason = "preferred left arm";
+            } else if (preferred_arm_ == "right") {
+                use_right_hand = true;
+                selection_reason = "preferred right arm";
+            } else {
+                // "closest" (por defecto):
+                // En Justina, base_link tiene +Y a la izquierda y -Y a la derecha.
+                // Brazo izquierdo en Y > 0 (+0.22m), brazo derecho en Y < 0 (-0.22m).
+                // Si target_y >= 0.0, el objeto está a la izquierda o centrado -> brazo izquierdo está más cerca.
+                // Si target_y < 0.0, el objeto está a la derecha -> brazo derecho está más cerca.
+                use_right_hand = (target_y < 0.0);
+                selection_reason = use_right_hand ? "closer arm (right)" : "closer arm (left)";
+            }
+        } else if (left_available) {
+            use_right_hand = false;
+            selection_reason = "only left hand available";
+        } else {
+            use_right_hand = true;
+            selection_reason = "only right hand available";
+        }
     }
 
-    const double distance_m =
+    double distance_m =
         use_right_hand ? object_lateral_offset_m_ : -object_lateral_offset_m_;
+    if (!is_drop_target) {
+        const double desired_y =
+            use_right_hand ? -object_lateral_offset_m_ : object_lateral_offset_m_;
+        const double raw_shift = target_y - desired_y;
+        const double sign = raw_shift >= 0.0 ? 1.0 : -1.0;
+        const double mag = std::clamp(std::abs(raw_shift), 0.05, 0.25);
+        distance_m = sign * mag;
+    }
     const char *selected_hand = use_right_hand ? "right_hand" : "left_hand";
-    const char *direction = use_right_hand ? "left" : "right";
+    const char *direction = distance_m > 0.0 ? "left" : "right";
 
     detail = std::string("object_lateral_adjustment_") + selected_hand +
              "_move_" + direction;
@@ -1204,25 +1393,29 @@ bool Approach::moveBaseLaterally(
 
 bool Approach::applySafeDropFinalCorrection(
     const std::string &category,
+    const std::string &id,
     const geometry_msgs::msg::PoseStamped &global_pose,
     const std::shared_ptr<GoalHandle> &gh,
     std::string &detail) {
     detail.clear();
-    if (category != "safe_drop") {
+    const bool is_safe_drop = (category == "safe_drop");
+    const bool is_object = !is_safe_drop && isObjectTarget(category, id);
+    if (!is_safe_drop && !is_object) {
         return true;
     }
 
     // La marca de navegacion puede quedarse corta por criterios del planner;
-    // para safe_drop damos un ultimo pulso local antes del ajuste lateral.
+    // para safe_drop y objetos damos un ultimo pulso local antes del ajuste lateral.
     geometry_msgs::msg::PoseStamped target_in_base;
     try {
         auto map_pose_now = global_pose;
-        map_pose_now.header.stamp = node_->now();
+        map_pose_now.header.stamp = rclcpp::Time(0);
         target_in_base = tf_buffer_->transform(map_pose_now, "base_link", 200ms);
     } catch (const tf2::TransformException &ex) {
-        detail = "safe_drop_final_correction_tf_failed";
+        detail = is_safe_drop ? "safe_drop_final_correction_tf_failed"
+                              : "object_final_correction_tf_failed";
         RCLCPP_WARN(node_->get_logger(),
-                    "[Approach] Safe-drop final correction skipped: %s",
+                    "[Approach] Final correction skipped: %s",
                     ex.what());
         publishFeedback(gh, ApproachState::APPROACHING, detail);
         return true;
@@ -1231,6 +1424,40 @@ bool Approach::applySafeDropFinalCorrection(
     const double dx = target_in_base.pose.position.x;
     const double dy = target_in_base.pose.position.y;
     const double residual = std::hypot(dx, dy);
+
+    if (is_object) {
+        // Para objetos, global_pose (nav) se calcula a 0.30 m del objeto.
+        // Dejar dx ~ 0.15 m al punto nav coloca el objeto a ~0.45 m de base_link.
+        constexpr double kDesiredObjectNavResidualX = 0.15;
+        constexpr double kObjectForwardTriggerX = 0.18;
+        constexpr double kObjectMaxForwardStepM = 0.20;
+        RCLCPP_INFO(
+            node_->get_logger(),
+            "[Approach] Object final residual after navigation: dx=%.3f dy=%.3f dist=%.3f",
+            dx, dy, residual);
+        if (dx <= kObjectForwardTriggerX || dx > 0.45) {
+            detail = "object_final_correction_not_needed";
+            publishFeedback(gh, ApproachState::APPROACHING, detail);
+            return true;
+        }
+        const double forward_step =
+            std::clamp(dx - kDesiredObjectNavResidualX, 0.0, kObjectMaxForwardStepM);
+        detail = "object_final_correction";
+        RCLCPP_INFO(
+            node_->get_logger(),
+            "[Approach] Advancing base %.3f m forward to place object within grasp range",
+            forward_step);
+        publishFeedback(gh, ApproachState::APPROACHING, detail);
+        if (!moveBaseRelative(forward_step, 0.0, gh)) {
+            detail = "object_final_correction_cancelled";
+            publishFeedback(gh, ApproachState::FAILED, detail);
+            return false;
+        }
+        detail = "object_final_correction_done";
+        publishFeedback(gh, ApproachState::APPROACHING, detail);
+        return true;
+    }
+
     RCLCPP_INFO(node_->get_logger(),
                 "[Approach] Safe-drop final residual after navigation: dx=%.3f dy=%.3f dist=%.3f",
                 dx, dy, residual);
@@ -1345,7 +1572,7 @@ bool Approach::confirmAndOrientToPerson(
     double dist_in_base = 0.0;
     try {
         auto map_pose_now = global_pose;
-        map_pose_now.header.stamp = node_->now();
+        map_pose_now.header.stamp = rclcpp::Time(0);
         const auto target_in_base =
             tf_buffer_->transform(map_pose_now, "base_link", 100ms);
         dist_in_base = std::hypot(
@@ -1369,7 +1596,10 @@ bool Approach::confirmAndOrientToPerson(
                     ex.what());
     }
 
-    constexpr double kDesiredPersonDistanceM = 0.80;
+    if (node_->has_parameter("approach.person_distance_m")) {
+        person_distance_m_ = node_->get_parameter("approach.person_distance_m").as_double();
+    }
+    const double desired_person_distance = person_distance_m_;
     constexpr double kPersonAdvanceSpeedMps = 0.15;
 
     auto advanceForwardSmoothly = [&](double advance_m) {
@@ -1382,8 +1612,8 @@ bool Approach::confirmAndOrientToPerson(
         rclcpp::Rate rate(30.0);
         RCLCPP_INFO(
             node_->get_logger(),
-            "[Approach] Advancing base %.2f m forward to reach ~0.80 m from person...",
-            clamped_advance);
+            "[Approach] Advancing base %.2f m forward to reach ~%.2f m from person...",
+            clamped_advance, desired_person_distance);
         while (rclcpp::ok() &&
                std::chrono::duration<double>(
                    std::chrono::steady_clock::now() - start_time).count() <
@@ -1397,7 +1627,7 @@ bool Approach::confirmAndOrientToPerson(
         hardware_->MoveBase(0.0, 0.0, 0.0);
     };
 
-    // 2. Confirmar visualmente si la persona está frente al robot y afinar orientación/distancia (~0.80m)
+    // 2. Confirmar visualmente si la persona está frente al robot y afinar orientación/distancia
     if (vision_) {
         if (hardware_) {
             hardware_->MoveHead({0.0, -0.15}, 3s);
@@ -1413,15 +1643,15 @@ bool Approach::confirmAndOrientToPerson(
 
             RCLCPP_INFO(
                 node_->get_logger(),
-                "[Approach] Confirmed person visually at dist=%.2f m yaw=%.2f rad",
-                person_dist, person_yaw);
+                "[Approach] Confirmed person visually at dist=%.2f m yaw=%.2f rad (target=%.2f m)",
+                person_dist, person_yaw, desired_person_distance);
 
             if (std::abs(person_yaw) > 0.10) {
                 rotateBaseInPlace(person_yaw, gh);
             }
-            if (person_dist > kDesiredPersonDistanceM + 0.08 &&
-                person_dist <= 1.85) {
-                advanceForwardSmoothly(person_dist - kDesiredPersonDistanceM);
+            if (person_dist > desired_person_distance + 0.10 &&
+                person_dist <= 2.2) {
+                advanceForwardSmoothly(person_dist - desired_person_distance);
             }
             if (hardware_) {
                 hardware_->LookAt(confirmed_det.pose);
@@ -1432,7 +1662,7 @@ bool Approach::confirmAndOrientToPerson(
                     category, id.empty() ? "last" : id, "navigation",
                     updated_nav.dump());
             }
-            detail = "person_confirmed_and_oriented_0.8m";
+            detail = "person_confirmed_and_oriented_" + std::to_string(desired_person_distance).substr(0, 3) + "m";
             return true;
         }
     }
@@ -1442,8 +1672,8 @@ bool Approach::confirmAndOrientToPerson(
         return false;
     }
 
-    if (dist_in_base > 0.18 && dist_in_base <= 0.65) {
-        advanceForwardSmoothly(dist_in_base - 0.10);
+    if (dist_in_base > 0.30 && dist_in_base <= 0.65) {
+        advanceForwardSmoothly(dist_in_base - 0.20);
     }
 
     detail = "oriented_to_fixed_person_goal";

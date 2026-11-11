@@ -1,13 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <launch>
 
+  <arg name="namespace" default="executor"/>
+  <arg name="approach_person_distance_m" default="0.80"/>
+
   <group>
   
-    <push_ros_namespace namespace="executor"/>
+    <push_ros_namespace namespace="$(var namespace)"/>
     
 	<include file="$(find-pkg-share executor_manager)/launch/executor_manager.launch.xml"/>
 	
-    <include file="$(find-pkg-share executor_worker)/launch/executor_worker.launch.xml"/>
+    <include file="$(find-pkg-share executor_worker)/launch/executor_worker.launch.xml">
+      <arg name="approach_person_distance_m" value="$(var approach_person_distance_m)"/>
+    </include>
     
   </group>
 

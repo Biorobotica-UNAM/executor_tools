@@ -74,6 +74,7 @@ private:
                            const std::shared_ptr<GoalHandle> &gh) const;
     bool applySafeDropFinalCorrection(
         const std::string &category,
+        const std::string &id,
         const geometry_msgs::msg::PoseStamped &global_pose,
         const std::shared_ptr<GoalHandle> &gh,
         std::string &detail);
@@ -126,10 +127,14 @@ private:
     bool collision_risk_detected_{false};
     int navigation_status_code_{-1};
     std::string navigation_status_text_;
-    double object_lateral_offset_m_{0.15};
-    double centered_y_threshold_m_{0.08};
-    double person_partial_distance_m_{1.0};
-    double person_partial_min_remaining_m_{0.75};
+    double object_lateral_offset_m_{0.18};
+    double centered_y_threshold_m_{0.15};
+    double person_partial_distance_m_{2.5};
+    double person_partial_min_remaining_m_{0.80};
     double person_partial_timeout_s_{45.0};
+    double person_distance_m_{0.80};
+    std::string preferred_arm_{"closest"};
+    bool enable_right_arm_{true};
+    bool enable_left_arm_{true};
 };
 #endif
