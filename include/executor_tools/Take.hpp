@@ -150,4 +150,8 @@ private:
     const double             x_high_limit = 0.55;
     const double             y_low_limit  = 0.05;
     const double             y_high_limit = 0.35;
+
+    // ── Arm enable flags (por ahora solo brazo izquierdo activo) ─
+    bool                     enable_left_arm_{true};
+    bool                     enable_right_arm_{false};
 };

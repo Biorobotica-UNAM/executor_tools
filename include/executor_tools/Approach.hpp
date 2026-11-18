@@ -133,8 +133,8 @@ private:
     double person_partial_min_remaining_m_{0.80};
     double person_partial_timeout_s_{45.0};
     double person_distance_m_{0.80};
-    std::string preferred_arm_{"closest"};
-    bool enable_right_arm_{true};
+    std::string preferred_arm_{"left"};
+    bool enable_right_arm_{false};
     bool enable_left_arm_{true};
 };
 #endif

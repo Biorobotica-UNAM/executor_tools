@@ -16,7 +16,16 @@ Take::Take(
   hri_(hri),
   visual_grasp_approach_(
       std::make_unique<VisualGraspApproach>(node, manipulation, hardware))
-{}
+{
+    if (!node_->has_parameter("take.enable_left_arm")) {
+        node_->declare_parameter<bool>("take.enable_left_arm", enable_left_arm_);
+    }
+    if (!node_->has_parameter("take.enable_right_arm")) {
+        node_->declare_parameter<bool>("take.enable_right_arm", enable_right_arm_);
+    }
+    enable_left_arm_  = node_->get_parameter("take.enable_left_arm").as_bool();
+    enable_right_arm_ = node_->get_parameter("take.enable_right_arm").as_bool();
+}
 
 // ─────────────────────────────────────────────────────────────
 //  run
@@ -148,6 +157,13 @@ Result Take::run(
     const double y_coord     = target_data[1].get<double>();
     const double abs_y_coord = std::abs(y_coord);
 
+    if (node_->has_parameter("take.enable_left_arm")) {
+        enable_left_arm_ = node_->get_parameter("take.enable_left_arm").as_bool();
+    }
+    if (node_->has_parameter("take.enable_right_arm")) {
+        enable_right_arm_ = node_->get_parameter("take.enable_right_arm").as_bool();
+    }
+
 	if (category_name == "groceries")
     {
         if (!selectArm(arm_group_, hand,
@@ -225,10 +241,17 @@ Result Take::run(
         return {false, "FAILED", "pose_out_of_range"};
     }
 
-    if (abs_y_coord > y_high_limit || abs_y_coord < y_low_limit) {
+    const bool y_in_left_range  = (y_coord >= y_low_limit && y_coord <= y_high_limit);
+    const bool y_in_right_range = (-y_coord >= y_low_limit && -y_coord <= y_high_limit);
+    const bool y_in_range =
+        (enable_left_arm_ && y_in_left_range) ||
+        (enable_right_arm_ && y_in_right_range);
+
+    if (!y_in_range) {
         RCLCPP_WARN(node_->get_logger(),
-            "[take] Pose Y out of range: |y|=%.3f (y=%.3f, limits=[%.3f, %.3f]), x=%.3f",
-            abs_y_coord, y_coord, y_low_limit, y_high_limit, x_coord);
+            "[take] Pose Y out of range: |y|=%.3f (y=%.3f, limits=[%.3f, %.3f], left_enabled=%d, right_enabled=%d), x=%.3f",
+            abs_y_coord, y_coord, y_low_limit, y_high_limit,
+            enable_left_arm_, enable_right_arm_, x_coord);
         publishFeedback(gh, TakeState::FAILED, "pose_out_of_range");
         return {false, "FAILED", "pose_out_of_range"};
     }
@@ -546,19 +569,27 @@ bool Take::selectArm(
     const std::string& left_obj,
     const double y_coord) const
 {
+    const bool left_available  = enable_left_arm_  && (left_obj == "nothing");
+    const bool right_available = enable_right_arm_ && (right_obj == "nothing");
+
     arm_group = (y_coord >= 0.0) ? "left_arm_group" : "right_arm_group";
 
-    if (arm_group == "left_arm_group" && left_obj == "nothing") {
+    if (arm_group == "left_arm_group" && left_available) {
         hand = "left_hand";
         return true;
-    } else if (arm_group == "left_arm_group" && left_obj != "nothing") {
+    } else if (arm_group == "left_arm_group" && !left_available) {
         arm_group = "right_arm_group";
     }
 
-    if (arm_group == "right_arm_group" && right_obj == "nothing") {
+    if (arm_group == "right_arm_group" && right_available) {
         hand = "right_hand";
         return true;
-    } else if (arm_group == "right_arm_group" && right_obj != "nothing") {
+    } else if (arm_group == "right_arm_group" && !right_available) {
+        if (left_available) {
+            arm_group = "left_arm_group";
+            hand = "left_hand";
+            return true;
+        }
         return false;
     }
 
