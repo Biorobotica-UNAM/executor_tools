@@ -1,5 +1,6 @@
 #include "executor_tools/Analyze.hpp"
 #include <chrono>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <string>
@@ -28,13 +29,18 @@ Result AnalyzeObjects::run(const std::string &argument,
 
   publishFeedback(gh, AnalyzeObjectsState::READY);
 
-  // ── Posicionar cabeza ──────────────────────────────
+  // ── Posicionar cabeza y esperar pose real ──────────
   publishFeedback(gh, AnalyzeObjectsState::MOVING_HEAD);
-  hardware_->MoveHead({0.0, -0.60});
-  std::this_thread::sleep_for(1500ms);
+  if (!moveHeadAndWait(0.0, -0.60, gh)) {
+    if (!gh->is_active()) {
+      return {false, "FAILED", "goal_inactive"};
+    }
+    publishFeedback(gh, AnalyzeObjectsState::FAILED, "head_move_failed");
+    return {false, "FAILED", "head_move_failed"};
+  }
 
   publishFeedback(gh, AnalyzeObjectsState::STABILIZING);
-  std::this_thread::sleep_for(500ms);
+  std::this_thread::sleep_for(600ms);
   // ──────────────────────────────────────────────────
 
   nlohmann::json json_args;
@@ -103,6 +109,84 @@ Result AnalyzeObjects::run(const std::string &argument,
                     "service_failed_or_no_objects");
     return {false, "FAILED", "analytics_failed"};
   }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  moveHeadAndWait — mueve la cabeza y espera a que /hardware/head/current_pose
+//  llegue dentro de tolerancia (con timeout de seguridad).
+// ─────────────────────────────────────────────────────────────
+bool AnalyzeObjects::moveHeadAndWait(double target_pan, double target_tilt,
+                                     const std::shared_ptr<GoalHandle> &gh) {
+  constexpr double kPoseToleranceRad = 0.05;
+  constexpr int kRequiredStableSamples = 4;  // ~200 ms consecutivos en pose
+  constexpr auto kPollInterval = 50ms;
+  constexpr auto kWaitTimeout = 6000ms;
+
+  const bool cmd_ok = hardware_->MoveHead({target_pan, target_tilt});
+  if (!cmd_ok) {
+    RCLCPP_WARN(node_->get_logger(),
+                "[analyze_objects] MoveHead(%.2f, %.2f) returned false; "
+                "verifying actual head pose anyway.",
+                target_pan, target_tilt);
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  int stable_samples = 0;
+  bool saw_pose = false;
+  double last_pan = 0.0;
+  double last_tilt = 0.0;
+
+  while (rclcpp::ok() && gh && gh->is_active()) {
+    const auto pose = hardware_->GetCurrentPose("head");
+    if (pose.size() >= 2) {
+      saw_pose = true;
+      last_pan = pose[0];
+      last_tilt = pose[1];
+
+      const double err_pan = std::abs(last_pan - target_pan);
+      const double err_tilt = std::abs(last_tilt - target_tilt);
+      if (err_pan <= kPoseToleranceRad && err_tilt <= kPoseToleranceRad) {
+        if (++stable_samples >= kRequiredStableSamples) {
+          const auto elapsed_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count();
+          RCLCPP_INFO(node_->get_logger(),
+                      "[analyze_objects] Head settled at [%.3f, %.3f] "
+                      "(target=[%.2f, %.2f]) in %ld ms",
+                      last_pan, last_tilt, target_pan, target_tilt,
+                      static_cast<long>(elapsed_ms));
+          return true;
+        }
+      } else {
+        stable_samples = 0;
+      }
+    }
+
+    if (std::chrono::steady_clock::now() - start >= kWaitTimeout) {
+      break;
+    }
+    std::this_thread::sleep_for(kPollInterval);
+  }
+
+  if (!gh || !gh->is_active() || !rclcpp::ok()) {
+    return false;
+  }
+
+  if (saw_pose) {
+    RCLCPP_WARN(node_->get_logger(),
+                "[analyze_objects] Head did not reach [%.2f, %.2f] within "
+                "%ld ms (last pose=[%.3f, %.3f])",
+                target_pan, target_tilt,
+                static_cast<long>(kWaitTimeout.count()), last_pan, last_tilt);
+    return cmd_ok;
+  }
+
+  RCLCPP_WARN(node_->get_logger(),
+              "[analyze_objects] /hardware/head/current_pose unavailable; "
+              "continuing after fallback wait (MoveHead=%s)",
+              cmd_ok ? "OK" : "FAILED");
+  return cmd_ok;
 }
 
 // ─────────────────────────────────────────────────────────────

@@ -40,6 +40,9 @@ public:
              const std::shared_ptr<GoalHandle> &gh);
 
 private:
+  bool moveHeadAndWait(double target_pan, double target_tilt,
+                       const std::shared_ptr<GoalHandle> &gh);
+
   // Métodos internos que consumen directamente tu fachada de Vision.hpp
   bool runCount(const std::string &target_class, bool reset_count,
                 std::string &out_msg);
