@@ -29,7 +29,7 @@ find_package(knowledge_tools REQUIRED)
 # -----------------------------
 # Library
 # -----------------------------
-add_library(${PROJECT_NAME}
+add_library(${PROJECT_NAME} SHARED
   src/Say.cpp
   src/Approach.cpp
   src/GoTo.cpp

@@ -79,6 +79,14 @@ Result Listen::run(const std::string &argument,
 
   RCLCPP_INFO(node_->get_logger(), "Heard: %s", speech.c_str());
 
+  // ── RAW / COMMAND mode: return transcription verbatim ───
+  if (mode == ListenMode::SIMPLE &&
+      (attribute == "raw" || attribute == "command")) {
+    const std::string summary = argument + "=" + speech;
+    publishFeedback(gh, ListenState::SUCCESS, summary);
+    return {true, "SUCCESS", summary, ErrorCode::NONE};
+  }
+
   // ── PARSING (with retry) ────────────────────────────────
   publishFeedback(gh, ListenState::PARSING, speech);
 

@@ -10,6 +10,34 @@
 
 using namespace std::chrono_literals;
 
+namespace {
+bool parseFaceCenter(const std::string &coords, double &cx, double &cy) {
+  std::stringstream ss(coords);
+  std::string tok;
+  double bbox[4] = {};
+  for (int i = 0; i < 4; ++i) {
+    if (!std::getline(ss, tok, ','))
+      return false;
+    try {
+      bbox[i] = std::stod(tok);
+    } catch (...) {
+      return false;
+    }
+  }
+  cx = (bbox[0] + bbox[2]) * 0.5;
+  cy = (bbox[1] + bbox[3]) * 0.5;
+  return true;
+}
+
+bool isPlausibleFacePoint(const geometry_msgs::msg::PointStamped &pt) {
+  if (pt.header.frame_id.empty() || pt.header.frame_id == "base_link" ||
+      pt.header.frame_id == "base_footprint") {
+    return pt.point.z >= 0.65 && pt.point.z <= 2.30;
+  }
+  return true;
+}
+} // namespace
+
 // ============================================================
 // Constructor
 // ============================================================
@@ -249,90 +277,116 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
   publishFeedback(gh, FindPersonState::LOOK_AT_TARGET);
 
   constexpr int    kMaxCenterIter      = 2;
+  constexpr double kImageCenterX       = 320.0;
   constexpr double kImageCenterY       = 240.0;
-  constexpr double kCenterThresholdPx  = 40.0;
+  constexpr double kCenterThresholdPxX = 70.0;
+  constexpr double kCenterThresholdPxY = 40.0;
 
   Vision::PersonDetection current_detection = detection;
 
-  for (int iter = 0; iter < kMaxCenterIter; ++iter) {
-    if (executor_tools::isGoalCancelled(gh))
-      return false;
+  double init_cx = kImageCenterX;
+  double init_cy = kImageCenterY;
+  const bool has_init_center =
+      parseFaceCenter(current_detection.coords, init_cx, init_cy);
+  const bool already_centered =
+      has_init_center &&
+      std::abs(init_cx - kImageCenterX) < kCenterThresholdPxX &&
+      std::abs(init_cy - kImageCenterY) < kCenterThresholdPxY;
 
-    // ── 3a. LookAt con la pose del frame actual ───────────
-    geometry_msgs::msg::PointStamped look_point;
-    look_point.header = current_detection.pose.header;
-    look_point.point  = current_detection.pose.pose.position;
-
-    hardware_->LookAt(look_point);
-
+  if (already_centered) {
     RCLCPP_INFO(node_->get_logger(),
-                "[FindPerson] Centering iter=%d LookAt pos=[%.3f %.3f %.3f]",
-                iter,
-                look_point.point.x,
-                look_point.point.y,
-                look_point.point.z);
+                "[FindPerson] Face already centered (cx=%.1f cy=%.1f), skipping LookAt",
+                init_cx, init_cy);
+  } else {
+    bool moved_by_look_at = false;
+    for (int iter = 0; iter < kMaxCenterIter; ++iter) {
+      if (executor_tools::isGoalCancelled(gh))
+        return false;
 
-    // ── 3b. Esperar estabilización real antes de re-detectar
-    if (!waitForHeadStable(gh))
-      return false;
+      // ── 3a. LookAt con la pose del frame actual ───────────
+      geometry_msgs::msg::PointStamped look_point;
+      look_point.header = current_detection.pose.header;
+      look_point.point  = current_detection.pose.pose.position;
 
-    if (!executor_tools::sleepInterruptible(1000ms, gh))
-      return false;
-
-    // ── 3c. Re-detect con cabeza quieta ───────────────────
-    Vision::PersonDetection refined;
-    if (!vision_->DetectPersonPose(refined, 2s)) {
-      RCLCPP_WARN(node_->get_logger(),
-                  "[FindPerson] Re-detect failed on centering iter=%d, using last valid pose",
-                  iter);
-      break;
-    }
-
-    if (executor_tools::isGoalCancelled(gh))
-      return false;
-
-    const double current_dist = std::hypot(
-        current_detection.pose.pose.position.x,
-        current_detection.pose.pose.position.y);
-    const double refined_dist = std::hypot(
-        refined.pose.pose.position.x,
-        refined.pose.pose.position.y);
-
-    if (current_dist > 0.2 && refined_dist > current_dist + 0.45) {
-      RCLCPP_WARN(
-          node_->get_logger(),
-          "[FindPerson] Centering iter=%d refined pose jumped far (%.2f m -> %.2f m); keeping closer pose to avoid background wall",
-          iter, current_dist, refined_dist);
-      current_detection.coords = refined.coords;
-    } else {
-      current_detection = refined;
-    }
-
-    // ── 3d. Comprobar si la cara ya está centrada ─────────
-    double face_center_y = kImageCenterY;
-    {
-      std::stringstream ss(refined.coords);
-      std::string tok;
-      double bbox[4] = {};
-      bool ok = true;
-      for (int i = 0; i < 4; ++i) {
-        if (!std::getline(ss, tok, ',')) { ok = false; break; }
-        try { bbox[i] = std::stod(tok); } catch (...) { ok = false; break; }
+      if (!isPlausibleFacePoint(look_point)) {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[FindPerson] Skipping LookAt on implausible face point frame='%s' pos=[%.3f %.3f %.3f]",
+                    look_point.header.frame_id.c_str(),
+                    look_point.point.x, look_point.point.y, look_point.point.z);
+        break;
       }
-      if (ok)
-        face_center_y = (bbox[1] + bbox[3]) * 0.5;
-    }
 
-    const double error_y = std::abs(face_center_y - kImageCenterY);
-    RCLCPP_INFO(node_->get_logger(),
-                "[FindPerson] Centering iter=%d face_center_y=%.1f error=%.1f px",
-                iter, face_center_y, error_y);
+      moved_by_look_at = true;
+      hardware_->LookAt(look_point);
 
-    if (error_y < kCenterThresholdPx) {
       RCLCPP_INFO(node_->get_logger(),
-                  "[FindPerson] Face centered (error=%.1f < %.1f px), stopping early",
-                  error_y, kCenterThresholdPx);
-      break;
+                  "[FindPerson] Centering iter=%d LookAt pos=[%.3f %.3f %.3f]",
+                  iter,
+                  look_point.point.x,
+                  look_point.point.y,
+                  look_point.point.z);
+
+      // ── 3b. Esperar estabilización real antes de re-detectar
+      if (!waitForHeadStable(gh))
+        return false;
+
+      if (!executor_tools::sleepInterruptible(1000ms, gh))
+        return false;
+
+      // ── 3c. Re-detect con cabeza quieta ───────────────────
+      Vision::PersonDetection refined;
+      if (!vision_->DetectPersonPose(refined, 2s)) {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[FindPerson] Re-detect failed on centering iter=%d, using last valid pose",
+                    iter);
+        if (moved_by_look_at) {
+          RCLCPP_WARN(node_->get_logger(),
+                      "[FindPerson] Restoring head to scan pose (pan=%.3f tilt=%.3f) after LookAt lost face",
+                      pan, tilt);
+          hardware_->MoveHead({pan, tilt}, 3s);
+          if (!waitForHeadStable(gh))
+            return false;
+        }
+        break;
+      }
+
+      if (executor_tools::isGoalCancelled(gh))
+        return false;
+
+      const double current_dist = std::hypot(
+          current_detection.pose.pose.position.x,
+          current_detection.pose.pose.position.y);
+      const double refined_dist = std::hypot(
+          refined.pose.pose.position.x,
+          refined.pose.pose.position.y);
+
+      if (current_dist > 0.2 && refined_dist > current_dist + 0.45) {
+        RCLCPP_WARN(
+            node_->get_logger(),
+            "[FindPerson] Centering iter=%d refined pose jumped far (%.2f m -> %.2f m); keeping closer pose to avoid background wall",
+            iter, current_dist, refined_dist);
+        current_detection.coords = refined.coords;
+      } else {
+        current_detection = refined;
+      }
+
+      // ── 3d. Comprobar si la cara ya está centrada ─────────
+      double face_center_x = kImageCenterX;
+      double face_center_y = kImageCenterY;
+      parseFaceCenter(refined.coords, face_center_x, face_center_y);
+
+      const double error_x = std::abs(face_center_x - kImageCenterX);
+      const double error_y = std::abs(face_center_y - kImageCenterY);
+      RCLCPP_INFO(node_->get_logger(),
+                  "[FindPerson] Centering iter=%d face_center=[%.1f, %.1f] error=[%.1f, %.1f] px",
+                  iter, face_center_x, face_center_y, error_x, error_y);
+
+      if (error_x < kCenterThresholdPxX && error_y < kCenterThresholdPxY) {
+        RCLCPP_INFO(node_->get_logger(),
+                    "[FindPerson] Face centered (error=[%.1f, %.1f] < [%.1f, %.1f] px), stopping early",
+                    error_x, error_y, kCenterThresholdPxX, kCenterThresholdPxY);
+        break;
+      }
     }
   }
 

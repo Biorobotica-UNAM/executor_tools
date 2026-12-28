@@ -75,6 +75,14 @@ bool isPersonCategory(const std::string &category) {
            category == "human" || category == "someone";
 }
 
+bool isPlausibleFacePose(const geometry_msgs::msg::PoseStamped &pose) {
+    if (pose.header.frame_id.empty() || pose.header.frame_id == "base_link" ||
+        pose.header.frame_id == "base_footprint") {
+        return pose.pose.position.z >= 0.65 && pose.pose.position.z <= 2.30;
+    }
+    return true;
+}
+
 void parseTargetArgument(const std::string &argument,
                          std::string &category,
                          std::string &id) {
@@ -722,7 +730,18 @@ Result Approach::run(const std::string &argument,
                       rotateBaseInPlace(person_yaw, gh);
                   }
                   if (hardware_) {
-                      hardware_->LookAt(stage1_det.pose);
+                      if (isPlausibleFacePose(stage1_det.pose)) {
+                          hardware_->LookAt(stage1_det.pose);
+                      } else {
+                          RCLCPP_WARN(
+                              node_->get_logger(),
+                              "[Approach] Skipping Stage 1 LookAt on implausible face pose frame='%s' pos=[%.3f %.3f %.3f]; keeping head forward",
+                              stage1_det.pose.header.frame_id.c_str(),
+                              stage1_det.pose.pose.position.x,
+                              stage1_det.pose.pose.position.y,
+                              stage1_det.pose.pose.position.z);
+                          hardware_->MoveHead({0.0, -0.10}, 3s);
+                      }
                   }
                   if (knowledge_) {
                       const auto updated_nav = poseToJsonArray(stage1_det.nav.pose);
@@ -2137,7 +2156,18 @@ bool Approach::confirmAndOrientToPerson(
                 advanceForwardSmoothly(person_dist - desired_person_distance);
             }
             if (hardware_) {
-                hardware_->LookAt(confirmed_det.pose);
+                if (isPlausibleFacePose(confirmed_det.pose)) {
+                    hardware_->LookAt(confirmed_det.pose);
+                } else {
+                    RCLCPP_WARN(
+                        node_->get_logger(),
+                        "[Approach] Skipping final LookAt on implausible face pose frame='%s' pos=[%.3f %.3f %.3f]; keeping head forward",
+                        confirmed_det.pose.header.frame_id.c_str(),
+                        confirmed_det.pose.pose.position.x,
+                        confirmed_det.pose.pose.position.y,
+                        confirmed_det.pose.pose.position.z);
+                    hardware_->MoveHead({0.0, -0.10}, 3s);
+                }
             }
             if (knowledge_ && person_dist <= desired_person_distance + 1.00) {
                 const auto updated_nav = poseToJsonArray(confirmed_det.nav.pose);
