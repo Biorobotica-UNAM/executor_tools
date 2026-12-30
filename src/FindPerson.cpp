@@ -1,4 +1,5 @@
 #include "executor_tools/FindPerson.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -26,8 +27,13 @@ FindPerson::FindPerson(const rclcpp::Node::SharedPtr &node,
 
 Result FindPerson::run(const std::string &argument,
                        const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_handle_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
+
+  if (argument.empty()) {
+    publishFeedback(gh, FindPersonState::FAILED, "empty_argument");
+    return {false, "FAILED", "empty_argument", ErrorCode::INVALID_ARGUMENT};
+  }
 
   publishFeedback(gh, FindPersonState::READY, argument);
 
@@ -91,20 +97,20 @@ Result FindPerson::run(const std::string &argument,
   // ── Scanning loop ────────────────────────────────────────
 
   for (const auto &sp : scan_points) {
-    if (!gh->is_active())
-      return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     std::string found_name;
 
     const bool found = scanPosition(sp.pan, sp.tilt, anybody, argument,
                                     category, person_index, found_name, gh);
 
-    if (!gh->is_active())
-      return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     if (found) {
       publishFeedback(gh, FindPersonState::SUCCESS, found_name);
-      return {true, "SUCCESS", "person_found: " + found_name};
+      return {true, "SUCCESS", "person_found: " + found_name, ErrorCode::NONE};
     }
   }
 
@@ -112,7 +118,7 @@ Result FindPerson::run(const std::string &argument,
 
   hardware_->MoveHead({0.0, 0.0});
   publishFeedback(gh, FindPersonState::FAILED, argument);
-  return {false, "FAILED", "person_not_found: " + argument};
+  return {false, "FAILED", "person_not_found: " + argument, ErrorCode::NOT_FOUND};
 }
 
 // ============================================================
@@ -143,7 +149,8 @@ bool FindPerson::waitForHeadStable(const std::shared_ptr<GoalHandle> &gh,
   constexpr int kMinSettleMs = 150; // tiempo mínimo antes de empezar a muestrear
 
   // Pausa mínima para que el servo arranque el movimiento
-  std::this_thread::sleep_for(std::chrono::milliseconds(kMinSettleMs));
+  if (!executor_tools::sleepInterruptible(std::chrono::milliseconds(kMinSettleMs), gh))
+    return false;
 
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -153,10 +160,11 @@ bool FindPerson::waitForHeadStable(const std::shared_ptr<GoalHandle> &gh,
   int    stable_count = 0;
 
   while (std::chrono::steady_clock::now() < deadline) {
-    if (!gh || !gh->is_active())
+    if (executor_tools::isGoalCancelled(gh))
       return false;
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(kPollMs));
+    if (!executor_tools::sleepInterruptible(std::chrono::milliseconds(kPollMs), gh))
+      return false;
 
     const double cur_pan  = hardware_->GetCurrentPose("head", 0);
     const double cur_tilt = hardware_->GetCurrentPose("head", 1);
@@ -226,7 +234,7 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
     return false;
   }
 
-  if (!gh->is_active())
+  if (executor_tools::isGoalCancelled(gh))
     return false;
 
   RCLCPP_INFO(node_->get_logger(),
@@ -247,7 +255,7 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
   Vision::PersonDetection current_detection = detection;
 
   for (int iter = 0; iter < kMaxCenterIter; ++iter) {
-    if (!gh->is_active())
+    if (executor_tools::isGoalCancelled(gh))
       return false;
 
     // ── 3a. LookAt con la pose del frame actual ───────────
@@ -268,7 +276,8 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
     if (!waitForHeadStable(gh))
       return false;
 
-    rclcpp::sleep_for(std::chrono::milliseconds(1000));
+    if (!executor_tools::sleepInterruptible(1000ms, gh))
+      return false;
 
     // ── 3c. Re-detect con cabeza quieta ───────────────────
     Vision::PersonDetection refined;
@@ -279,7 +288,7 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
       break;
     }
 
-    if (!gh->is_active())
+    if (executor_tools::isGoalCancelled(gh))
       return false;
 
     const double current_dist = std::hypot(
@@ -329,7 +338,7 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
 
   const geometry_msgs::msg::PoseStamped target_pose = current_detection.pose;
 
-  if (!gh->is_active())
+  if (executor_tools::isGoalCancelled(gh))
     return false;
 
   // ── 4. Refresh del frame cacheado en face_recog ───────────
@@ -338,6 +347,8 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
   float centered_z = 0.0f;
 
   for (int attempt = 1; attempt <= 5; ++attempt) {
+    if (executor_tools::isGoalCancelled(gh))
+      return false;
     if (vision_->DetectPerson("", centered_coords, centered_z, 1s)) {
       refreshed = true;
       RCLCPP_INFO(node_->get_logger(),
@@ -347,7 +358,8 @@ bool FindPerson::scanPosition(double pan, double tilt, bool anybody,
     }
     RCLCPP_DEBUG(node_->get_logger(),
                  "[FindPerson] Could not refresh centered face frame (attempt %d)", attempt);
-    std::this_thread::sleep_for(200ms);
+    if (!executor_tools::sleepInterruptible(200ms, gh))
+      return false;
   }
 
   if (!refreshed) {

@@ -1,4 +1,5 @@
 #include "executor_tools/Receive.hpp"
+#include "executor_tools/SkillUtils.hpp"
 #include <chrono>
 #include <thread>
 
@@ -23,8 +24,8 @@ Receive::Receive(const rclcpp::Node::SharedPtr& node,
 Result Receive::run(const std::string& object_name,
                     const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     std::string item = object_name.empty() ? "item" : object_name;
 
@@ -45,7 +46,7 @@ Result Receive::run(const std::string& object_name,
     if (left_object.get<std::string>() != "nothing" &&
         right_object.get<std::string>() != "nothing") {
         publishFeedback(gh, ReceiveState::FAILED, "arm_not_available");
-        return {false, "FALSE", "arm_not_available"};
+        return {false, "FAILED", "arm_not_available", ErrorCode::ARM_UNAVAILABLE};
     }
 
     if (left_object.get<std::string>() != "nothing")
@@ -62,7 +63,7 @@ Result Receive::run(const std::string& object_name,
 
     if (!arm_ok) {
         publishFeedback(gh, ReceiveState::FAILED, "arm_failed_extension");
-        return {false, "FAILED", "arm_extension_failed"};
+        return {false, "FAILED", "arm_extension_failed", ErrorCode::HARDWARE_ERROR};
     }
 
     // 3. Abrir el Gripper 
@@ -72,17 +73,21 @@ Result Receive::run(const std::string& object_name,
 
     if (!gripper_ok) {
         publishFeedback(gh, ReceiveState::FAILED, "gripper_open_failed");
-        return {false, "FAILED", "gripper_open_failed"};
+        return {false, "FAILED", "gripper_open_failed", ErrorCode::HARDWARE_ERROR};
     }
 
-    std::this_thread::sleep_for(200ms); 
+    if (!executor_tools::sleepInterruptible(200ms, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
 
     // 4. Hablar 
     publishFeedback(gh, ReceiveState::SPEAKING, "Requesting placement of: " + item);
     std::string phrase = "Please hang the " + item + " in my hand. I will close my hand in 10. 9. 8. 7. 6. 5. 4. 3. 2. 1.";
     hri_->Say(phrase);
 
-    rclcpp::sleep_for(std::chrono::milliseconds(1000));
+    if (!executor_tools::sleepInterruptible(1000ms, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
 
     // 5. Cerrar la mano 
     publishFeedback(gh, ReceiveState::CLOSING_GRIPPER, "Closing gripper on " + item);
@@ -91,9 +96,11 @@ Result Receive::run(const std::string& object_name,
 
     if (!gripper_ok) {
         publishFeedback(gh, ReceiveState::FAILED, "gripper_close_failed");
-        return {false, "FAILED", "gripper_close_failed"};
+        return {false, "FAILED", "gripper_close_failed", ErrorCode::HARDWARE_ERROR};
     }
-    std::this_thread::sleep_for(3s); 
+    if (!executor_tools::sleepInterruptible(3s, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    } 
 
     // 6. Registrar el objeto que tiene en la mano
     publishFeedback(gh, ReceiveState::REPORTING_OCCUPANCY);
@@ -104,7 +111,7 @@ Result Receive::run(const std::string& object_name,
 
     if (!report_ok) {
         publishFeedback(gh, ReceiveState::FAILED, "report_object_failed");
-        return {false, "FAILED", "report_object_failed"};
+        return {false, "FAILED", "report_object_failed", ErrorCode::SERVICE_UNAVAILABLE};
     }
 
     // 7. Regresar el brazo a la posición de reposo
@@ -115,10 +122,10 @@ Result Receive::run(const std::string& object_name,
 
     if (reset_ok) {
         publishFeedback(gh, ReceiveState::SUCCESS, "receive_completed_for_" + item);
-        return {true, "SUCCESS", item + "_received_successfully"};
+        return {true, "SUCCESS", item + "_received_successfully", ErrorCode::NONE};
     } else {
         publishFeedback(gh, ReceiveState::FAILED, "arm_failed_reset");
-        return {false, "FAILED", "arm_reset_failed_after_receive"};
+        return {false, "FAILED", "arm_reset_failed_after_receive", ErrorCode::HARDWARE_ERROR};
     }
 }
 

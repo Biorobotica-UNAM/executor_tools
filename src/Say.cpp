@@ -16,6 +16,7 @@
  */
 
 #include "executor_tools/Say.hpp"
+#include "executor_tools/SkillUtils.hpp"
 #include <algorithm> 
 #include <array>
 #include <chrono>
@@ -142,8 +143,13 @@ Say::Say(const rclcpp::Node::SharedPtr&    node,
 Result Say::run(const std::string&                 phrase_key,
                 const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
+
+    if (phrase_key.empty()) {
+        publishFeedback(gh, SayState::FAILED, "empty_phrase");
+        return {false, "FAILED", "empty_phrase", ErrorCode::INVALID_ARGUMENT};
+    }
 
     // ── READY ─────────────────────────────────────────────
     publishFeedback(gh, SayState::READY, phrase_key);
@@ -190,11 +196,11 @@ Result Say::run(const std::string&                 phrase_key,
     // ── SUCCESS / FAILED ──────────────────────────────────
     if (ok) {
         publishFeedback(gh, SayState::SUCCESS, utterance);
-        return {true, "SUCCESS", "uttered: " + utterance};
+        return {true, "SUCCESS", "uttered: " + utterance, ErrorCode::NONE};
     }
 
     publishFeedback(gh, SayState::FAILED, "tts_failed");
-    return {false, "FAILED", "tts_failed: " + utterance};
+    return {false, "FAILED", "tts_failed: " + utterance, ErrorCode::SERVICE_UNAVAILABLE};
 }
 
 // =========================================================

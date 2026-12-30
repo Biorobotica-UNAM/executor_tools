@@ -1,4 +1,5 @@
 #include "executor_tools/Approach.hpp"
+#include "executor_tools/SkillUtils.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <cmath>
@@ -334,10 +335,15 @@ Approach::Approach(const rclcpp::Node::SharedPtr &node,
 Result Approach::run(const std::string &argument,
                      const std::shared_ptr<GoalHandle> &gh) 
 {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_handle_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
   publishFeedback(gh, ApproachState::READY, argument);
+
+  if (argument.empty()) {
+    publishFeedback(gh, ApproachState::FAILED, "empty_argument");
+    return {false, "FAILED", "empty_argument", ErrorCode::INVALID_ARGUMENT};
+  }
 
   // ── STEP 1 & 2: PARSEO DINÁMICO Y RESOLUCIÓN DE OBJETIVO ──────
   publishFeedback(gh, ApproachState::LOADING, argument);
@@ -352,7 +358,7 @@ Result Approach::run(const std::string &argument,
                    "[Approach] Empty or invalid navigation array for target: %s_%s", 
                    category.c_str(), id.c_str());
       publishFeedback(gh, ApproachState::FAILED, "invalid_knowledge_data");
-      return {false, "FAILED", "invalid_knowledge_data"};
+      return {false, "FAILED", "invalid_knowledge_data", ErrorCode::NOT_FOUND};
   }
 
   // ── STEP 3: CONSTRUCCIÓN DEL MENSAJE LOCAL (base_link) ────────
@@ -372,13 +378,13 @@ Result Approach::run(const std::string &argument,
   } catch (const tf2::TransformException &ex) {
       RCLCPP_ERROR(node_->get_logger(), "[Approach] TF translation crashed: %s", ex.what());
       publishFeedback(gh, ApproachState::FAILED, "tf_transform_error");
-      return {false, "FAILED", "tf_transform_error"};
+      return {false, "FAILED", "tf_transform_error", ErrorCode::TF_ERROR};
   } catch (const std::exception &ex) {
       RCLCPP_ERROR(node_->get_logger(),
                    "[Approach] Invalid navigation data for target %s_%s: %s",
                    category.c_str(), id.c_str(), ex.what());
       publishFeedback(gh, ApproachState::FAILED, "invalid_knowledge_data");
-      return {false, "FAILED", "invalid_knowledge_data"};
+      return {false, "FAILED", "invalid_knowledge_data", ErrorCode::NOT_FOUND};
   }
 
   RCLCPP_INFO(node_->get_logger(),
@@ -394,7 +400,7 @@ Result Approach::run(const std::string &argument,
   } catch (const tf2::TransformException &ex) {
       RCLCPP_ERROR(node_->get_logger(), "[Approach] TF translation crashed: %s", ex.what());
       publishFeedback(gh, ApproachState::FAILED, "tf_transform_error");
-      return {false, "FAILED", "tf_transform_error"};
+      return {false, "FAILED", "tf_transform_error", ErrorCode::TF_ERROR};
   }
 
   try {
@@ -526,7 +532,7 @@ Result Approach::run(const std::string &argument,
           detail += "; " + orient_detail;
       }
       publishFeedback(gh, ApproachState::SUCCESS, detail);
-      return {true, "SUCCESS", detail};
+      return {true, "SUCCESS", detail, ErrorCode::NONE};
   }
 
   auto waitHeadStable = [this, &gh](double target_pan, double target_tilt, int max_wait_ms = 800) {
@@ -534,17 +540,18 @@ Result Approach::run(const std::string &argument,
           return;
       }
       hardware_->MoveHead({target_pan, target_tilt}, 3s);
-      std::this_thread::sleep_for(350ms);
+      if (!executor_tools::sleepInterruptible(350ms, gh)) {
+          return;
+      }
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_ms);
       double prev_pan = hardware_->GetCurrentPose("head", 0);
       double prev_tilt = hardware_->GetCurrentPose("head", 1);
       int stable_samples = 0;
-      while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
-          if (gh && !gh->is_active()) {
+      while (executor_tools::isGoalRunning(gh) && std::chrono::steady_clock::now() < deadline) {
+          if (!executor_tools::sleepInterruptible(50ms, gh)) {
               return;
           }
-          std::this_thread::sleep_for(50ms);
           const double cur_pan = hardware_->GetCurrentPose("head", 0);
           const double cur_tilt = hardware_->GetCurrentPose("head", 1);
           const double delta =
@@ -682,13 +689,13 @@ Result Approach::run(const std::string &argument,
 
           bool re_detected = false;
           Vision::PersonDetection stage1_det;
-          if (vision_ && gh->is_active()) {
+          if (vision_ && executor_tools::isGoalRunning(gh)) {
               publishFeedback(gh, ApproachState::APPROACHING,
                               "stage1_reached_refining_person_pose");
               waitHeadStable(0.0, -0.15, 800);
               re_detected =
                   vision_->DetectPersonPose(stage1_det, 2s) && stage1_det.success;
-              if (!re_detected && gh->is_active()) {
+              if (!re_detected && executor_tools::isGoalRunning(gh)) {
                   waitHeadStable(0.0, 0.0, 600);
                   re_detected =
                       vision_->DetectPersonPose(stage1_det, 2s) && stage1_det.success;
@@ -823,7 +830,7 @@ Result Approach::run(const std::string &argument,
   RCLCPP_INFO(node_->get_logger(),
               "[Approach] Entering tracking loop. Monitoring navigation status and distance to goal...");
 
-  while (gh->is_active()) {
+  while (executor_tools::isGoalRunning(gh)) {
       const auto nav_status = navigationStatusSnapshot();
 
       if (nav_status.has_status &&
@@ -870,7 +877,7 @@ Result Approach::run(const std::string &argument,
                           std::string stage1_finish_detail;
                           if (transitionFromPersonStage1(false, stage1_finish_detail)) {
                               publishFeedback(gh, ApproachState::SUCCESS, stage1_finish_detail);
-                              return {true, "SUCCESS", stage1_finish_detail};
+                              return {true, "SUCCESS", stage1_finish_detail, ErrorCode::NONE};
                           }
                           continue;
                       }
@@ -882,12 +889,12 @@ Result Approach::run(const std::string &argument,
                           detail += "; " + orient_detail;
                       }
                       publishFeedback(gh, ApproachState::SUCCESS, detail);
-                      return {true, "SUCCESS", detail};
+                      return {true, "SUCCESS", detail, ErrorCode::NONE};
                   }
 	              std::string final_correction_detail;
 	              if (!applySafeDropFinalCorrection(category, id, global_pose, gh,
 	                                                final_correction_detail)) {
-	                  return {false, "FAILED", final_correction_detail};
+	                  return {false, "FAILED", final_correction_detail, ErrorCode::NAVIGATION_FAILED};
 	              }
 	              if (!final_correction_detail.empty()) {
 	                  detail += "; " + final_correction_detail;
@@ -895,7 +902,7 @@ Result Approach::run(const std::string &argument,
 	              std::string lateral_detail;
 	              if (!applyObjectLateralAdjustment(category, id, global_pose, gh,
 	                                                lateral_detail)) {
-	                  return {false, "FAILED", lateral_detail};
+	                  return {false, "FAILED", lateral_detail, ErrorCode::NAVIGATION_FAILED};
 	              }
               if (!lateral_detail.empty()) {
                   detail += "; " + lateral_detail;
@@ -924,7 +931,7 @@ Result Approach::run(const std::string &argument,
                   }
               }
               publishFeedback(gh, ApproachState::SUCCESS, detail);
-              return {true, "SUCCESS", detail};
+              return {true, "SUCCESS", detail, ErrorCode::NONE};
           }
 
           if (is_person_target) {
@@ -942,7 +949,7 @@ Result Approach::run(const std::string &argument,
                   std::string stage1_finish_detail;
                   if (transitionFromPersonStage1(nav_status.collision_risk, stage1_finish_detail)) {
                       publishFeedback(gh, ApproachState::SUCCESS, stage1_finish_detail);
-                      return {true, "SUCCESS", stage1_finish_detail};
+                      return {true, "SUCCESS", stage1_finish_detail, ErrorCode::NONE};
                   }
                   continue;
               }
@@ -957,7 +964,7 @@ Result Approach::run(const std::string &argument,
                   confirmAndOrientToPerson(category, id, global_pose, gh, false, orient_detail);
                   std::string ok_detail = "person_obstacle_confirmed: " + orient_detail;
                   publishFeedback(gh, ApproachState::SUCCESS, ok_detail);
-                  return {true, "SUCCESS", ok_detail};
+                  return {true, "SUCCESS", ok_detail, ErrorCode::NONE};
               }
 
               RCLCPP_WARN(
@@ -972,7 +979,7 @@ Result Approach::run(const std::string &argument,
                        "[Approach] Navigation reported failure: %s",
                        detail.c_str());
           publishFeedback(gh, ApproachState::FAILED, detail);
-          return {false, "FAILED", detail};
+          return {false, "FAILED", detail, ErrorCode::NAVIGATION_FAILED};
       }
 
       try {
@@ -1062,7 +1069,7 @@ Result Approach::run(const std::string &argument,
                           waiting_navigation_status_ = false;
                       }
                       publishFeedback(gh, ApproachState::SUCCESS, stage1_finish_detail);
-                      return {true, "SUCCESS", stage1_finish_detail};
+                      return {true, "SUCCESS", stage1_finish_detail, ErrorCode::NONE};
                   }
                   continue;
               }
@@ -1081,7 +1088,7 @@ Result Approach::run(const std::string &argument,
               const std::string detail =
                   "person_obstacle_confirmed: " + confirm_detail;
               publishFeedback(gh, ApproachState::SUCCESS, detail);
-              return {true, "SUCCESS", detail};
+              return {true, "SUCCESS", detail, ErrorCode::NONE};
           }
 
           const double active_arrival_tolerance =
@@ -1100,7 +1107,7 @@ Result Approach::run(const std::string &argument,
                           waiting_navigation_status_ = false;
                       }
                       publishFeedback(gh, ApproachState::SUCCESS, stage1_finish_detail);
-                      return {true, "SUCCESS", stage1_finish_detail};
+                      return {true, "SUCCESS", stage1_finish_detail, ErrorCode::NONE};
                   }
                   continue;
               }
@@ -1136,12 +1143,12 @@ Result Approach::run(const std::string &argument,
                       detail += "; " + orient_detail;
                   }
                   publishFeedback(gh, ApproachState::SUCCESS, detail);
-                  return {true, "SUCCESS", detail};
+                  return {true, "SUCCESS", detail, ErrorCode::NONE};
               }
               std::string final_correction_detail;
               if (!applySafeDropFinalCorrection(category, id, global_pose, gh,
                                                 final_correction_detail)) {
-                  return {false, "FAILED", final_correction_detail};
+                  return {false, "FAILED", final_correction_detail, ErrorCode::NAVIGATION_FAILED};
               }
               if (!final_correction_detail.empty()) {
                   detail += "; " + final_correction_detail;
@@ -1149,7 +1156,7 @@ Result Approach::run(const std::string &argument,
               std::string lateral_detail;
               if (!applyObjectLateralAdjustment(category, id, global_pose, gh,
                                                 lateral_detail)) {
-                  return {false, "FAILED", lateral_detail};
+                  return {false, "FAILED", lateral_detail, ErrorCode::NAVIGATION_FAILED};
               }
               if (!lateral_detail.empty()) {
                   detail += "; " + lateral_detail;
@@ -1178,7 +1185,7 @@ Result Approach::run(const std::string &argument,
                   }
               }
               publishFeedback(gh, ApproachState::SUCCESS, detail);
-              return {true, "SUCCESS", detail};
+              return {true, "SUCCESS", detail, ErrorCode::NONE};
           }
       } 
       catch (const tf2::TransformException &ex) {
@@ -1194,10 +1201,12 @@ Result Approach::run(const std::string &argument,
           stopNavigation();
           RCLCPP_ERROR(node_->get_logger(), "[Approach] Critical Error: Navigation timeout reached!");
           publishFeedback(gh, ApproachState::FAILED, "navigation_timeout");
-          return {false, "FAILED", "navigation_timeout"};
+          return {false, "FAILED", "navigation_timeout", ErrorCode::TIMEOUT};
       }
 
-      std::this_thread::sleep_for(100ms);
+      if (!executor_tools::sleepInterruptible(100ms, gh)) {
+          break;
+      }
   }
 
   // goal cancelado desde afuera
@@ -1206,14 +1215,14 @@ Result Approach::run(const std::string &argument,
       waiting_navigation_status_ = false;
   }
   stopNavigation();
-  return {false, "FAILED", "goal_cancelled"};
+  return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 }
 
 Result Approach::runPartial(const std::string &argument,
                             const std::shared_ptr<GoalHandle> &gh)
 {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_handle_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
   publishFeedback(gh, ApproachState::READY, "partial:" + argument);
 
@@ -1223,7 +1232,7 @@ Result Approach::runPartial(const std::string &argument,
 
   if (!isPersonCategory(category)) {
       publishFeedback(gh, ApproachState::FAILED, "partial_only_for_person_targets");
-      return {false, "FAILED", "partial_only_for_person_targets"};
+      return {false, "FAILED", "partial_only_for_person_targets", ErrorCode::INVALID_ARGUMENT};
   }
 
   publishFeedback(gh, ApproachState::LOADING, argument);
@@ -1232,7 +1241,7 @@ Result Approach::runPartial(const std::string &argument,
       argument, category, id, knowledge_, vision_, hardware_, node_->get_logger());
   if (!isValidNavigationArray(nav_array)) {
       publishFeedback(gh, ApproachState::FAILED, "invalid_knowledge_data");
-      return {false, "FAILED", "invalid_knowledge_data"};
+      return {false, "FAILED", "invalid_knowledge_data", ErrorCode::NOT_FOUND};
   }
 
   geometry_msgs::msg::PoseStamped target_local_pose;
@@ -1252,7 +1261,7 @@ Result Approach::runPartial(const std::string &argument,
                    "[Approach] Invalid partial navigation data for target %s_%s: %s",
                    category.c_str(), id.c_str(), ex.what());
       publishFeedback(gh, ApproachState::FAILED, "invalid_knowledge_data");
-      return {false, "FAILED", "invalid_knowledge_data"};
+      return {false, "FAILED", "invalid_knowledge_data", ErrorCode::NOT_FOUND};
   }
 
   if (node_->has_parameter("approach.person_partial_min_remaining_m")) {
@@ -1268,7 +1277,7 @@ Result Approach::runPartial(const std::string &argument,
 
   if (target_distance <= person_partial_min_remaining_m_) {
       publishFeedback(gh, ApproachState::SUCCESS, "partial_goal_already_close; approach_not_needed_already_close");
-      return {true, "SUCCESS", "partial_goal_already_close; approach_not_needed_already_close"};
+      return {true, "SUCCESS", "partial_goal_already_close; approach_not_needed_already_close", ErrorCode::NONE};
   }
 
   const double partial_distance =
@@ -1277,7 +1286,7 @@ Result Approach::runPartial(const std::string &argument,
 
   if (partial_distance <= 0.0) {
       publishFeedback(gh, ApproachState::SUCCESS, "partial_goal_already_close; approach_not_needed_already_close");
-      return {true, "SUCCESS", "partial_goal_already_close; approach_not_needed_already_close"};
+      return {true, "SUCCESS", "partial_goal_already_close; approach_not_needed_already_close", ErrorCode::NONE};
   }
 
   geometry_msgs::msg::PoseStamped partial_local_pose = target_local_pose;
@@ -1338,7 +1347,7 @@ Result Approach::runPartial(const std::string &argument,
                    "[Approach] Partial TF translation crashed: %s",
                    ex.what());
       publishFeedback(gh, ApproachState::FAILED, "tf_transform_error");
-      return {false, "FAILED", "tf_transform_error"};
+      return {false, "FAILED", "tf_transform_error", ErrorCode::TF_ERROR};
   }
 
   RCLCPP_INFO(node_->get_logger(),
@@ -1359,7 +1368,7 @@ Result Approach::runPartial(const std::string &argument,
   int last_reported_nav_status = -2;
   std::string last_reported_nav_text;
 
-  while (gh->is_active()) {
+  while (executor_tools::isGoalRunning(gh)) {
       const auto nav_status = navigationStatusSnapshot();
 
       if (nav_status.has_status &&
@@ -1392,11 +1401,11 @@ Result Approach::runPartial(const std::string &argument,
           if (nav_status.success) {
               stopNavigation();
               publishFeedback(gh, ApproachState::SUCCESS, detail);
-              return {true, "SUCCESS", detail};
+              return {true, "SUCCESS", detail, ErrorCode::NONE};
           }
 
           publishFeedback(gh, ApproachState::FAILED, detail);
-          return {false, "FAILED", detail};
+          return {false, "FAILED", detail, ErrorCode::NAVIGATION_FAILED};
       }
 
       try {
@@ -1424,7 +1433,7 @@ Result Approach::runPartial(const std::string &argument,
               refreshRemainingPersonPoseInKnowledge();
               publishFeedback(gh, ApproachState::SUCCESS,
                               "partial_arrived_by_tf_fallback");
-              return {true, "SUCCESS", "partial_arrived_by_tf_fallback"};
+              return {true, "SUCCESS", "partial_arrived_by_tf_fallback", ErrorCode::NONE};
           }
 
           if (distance_to_goal <= kArrivalTolerance) {
@@ -1445,7 +1454,7 @@ Result Approach::runPartial(const std::string &argument,
 
               publishFeedback(gh, ApproachState::SUCCESS,
                               "partial_arrived_by_tf_fallback");
-              return {true, "SUCCESS", "partial_arrived_by_tf_fallback"};
+              return {true, "SUCCESS", "partial_arrived_by_tf_fallback", ErrorCode::NONE};
           }
       } catch (const tf2::TransformException &ex) {
           RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
@@ -1460,10 +1469,12 @@ Result Approach::runPartial(const std::string &argument,
           }
           stopNavigation();
           publishFeedback(gh, ApproachState::FAILED, "partial_navigation_timeout");
-          return {false, "FAILED", "partial_navigation_timeout"};
+          return {false, "FAILED", "partial_navigation_timeout", ErrorCode::TIMEOUT};
       }
 
-      std::this_thread::sleep_for(100ms);
+      if (!executor_tools::sleepInterruptible(100ms, gh)) {
+          break;
+      }
   }
 
   // goal cancelado desde afuera
@@ -1472,7 +1483,7 @@ Result Approach::runPartial(const std::string &argument,
       waiting_navigation_status_ = false;
   }
   stopNavigation();
-  return {false, "FAILED", "goal_cancelled"};
+  return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 }
 
 // =========================================================
@@ -1804,7 +1815,7 @@ bool Approach::moveBaseLaterally(
            std::chrono::duration<double>(
                std::chrono::steady_clock::now() - start_time).count() <
                duration_s) {
-        if (!gh || !gh->is_active()) {
+        if (executor_tools::isGoalCancelled(gh)) {
             hardware_->MoveBase(0.0, 0.0, 0.0);
             return false;
         }
@@ -1939,7 +1950,7 @@ bool Approach::moveBaseRelative(
            std::chrono::duration<double>(
                std::chrono::steady_clock::now() - start_time).count() <
                duration_s) {
-        if (!gh || !gh->is_active()) {
+        if (executor_tools::isGoalCancelled(gh)) {
             hardware_->MoveBase(0.0, 0.0, 0.0);
             return false;
         }
@@ -1969,7 +1980,7 @@ bool Approach::rotateBaseInPlace(
            std::chrono::duration<double>(
                std::chrono::steady_clock::now() - start_time).count() <
                duration_s) {
-        if (!gh || !gh->is_active()) {
+        if (executor_tools::isGoalCancelled(gh)) {
             hardware_->MoveBase(0.0, 0.0, 0.0);
             return false;
         }
@@ -1989,7 +2000,7 @@ bool Approach::confirmAndOrientToPerson(
     bool require_visual_confirmation,
     std::string &detail) {
     detail.clear();
-    if (!gh || !gh->is_active()) {
+    if (executor_tools::isGoalCancelled(gh)) {
         detail = "goal_cancelled";
         return false;
     }
@@ -2035,17 +2046,18 @@ bool Approach::confirmAndOrientToPerson(
             return;
         }
         hardware_->MoveHead({target_pan, target_tilt}, 3s);
-        std::this_thread::sleep_for(350ms);
+        if (!executor_tools::sleepInterruptible(350ms, gh)) {
+            return;
+        }
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_ms);
         double prev_pan = hardware_->GetCurrentPose("head", 0);
         double prev_tilt = hardware_->GetCurrentPose("head", 1);
         int stable_samples = 0;
-        while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
-            if (!gh || !gh->is_active()) {
+        while (executor_tools::isGoalRunning(gh) && std::chrono::steady_clock::now() < deadline) {
+            if (!executor_tools::sleepInterruptible(50ms, gh)) {
                 return;
             }
-            std::this_thread::sleep_for(50ms);
             const double cur_pan = hardware_->GetCurrentPose("head", 0);
             const double cur_tilt = hardware_->GetCurrentPose("head", 1);
             const double delta =
@@ -2081,7 +2093,7 @@ bool Approach::confirmAndOrientToPerson(
                std::chrono::duration<double>(
                    std::chrono::steady_clock::now() - start_time).count() <
                    duration_s) {
-            if (!gh || !gh->is_active() ||
+            if (executor_tools::isGoalCancelled(gh) ||
                 navigationStatusSnapshot().collision_risk) {
                 break;
             }
@@ -2097,7 +2109,7 @@ bool Approach::confirmAndOrientToPerson(
         Vision::PersonDetection confirmed_det;
         bool detected =
             vision_->DetectPersonPose(confirmed_det, 2s) && confirmed_det.success;
-        if (!detected && gh->is_active()) {
+        if (!detected && executor_tools::isGoalRunning(gh)) {
             waitHeadStable(0.0, 0.0, 600);
             detected =
                 vision_->DetectPersonPose(confirmed_det, 2s) && confirmed_det.success;

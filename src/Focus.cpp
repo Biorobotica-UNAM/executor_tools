@@ -1,4 +1,5 @@
 #include "executor_tools/Focus.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 // =========================================================
 // Constructor
@@ -14,8 +15,8 @@ Focus::Focus(const rclcpp::Node::SharedPtr& node,
 Result Focus::run(const std::string& argument,
                   const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FocusState::READY, argument);
 
@@ -27,10 +28,10 @@ Result Focus::run(const std::string& argument,
 
     if (ok) {
         publishFeedback(gh, FocusState::SUCCESS, argument);
-        return {true, "SUCCESS", "focus_updated"};
+        return {true, "SUCCESS", "focus_updated", ErrorCode::NONE};
     } else {
         publishFeedback(gh, FocusState::FAILED, argument);
-        return {false, "FAILED", "focus_failed"};
+        return {false, "FAILED", "focus_failed", ErrorCode::SERVICE_UNAVAILABLE};
     }
 }
 

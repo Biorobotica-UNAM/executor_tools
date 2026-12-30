@@ -1,4 +1,5 @@
 #include "executor_tools/Point.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -20,8 +21,8 @@ Point::Point(const rclcpp::Node::SharedPtr&   node,
 Result Point::run(const std::string&                 argument,
                   const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     // ── READY ─────────────────────────────────────────────
     publishFeedback(gh, PointState::READY, argument);
@@ -58,8 +59,10 @@ Result Point::enable(const std::shared_ptr<GoalHandle>& gh)
         while (rclcpp::ok() &&
                (node_->now() - start).seconds() < duration_s)
         {
-            if (!gh->is_active())
-                return {false, "FAILED", "goal_cancelled_during_align"};
+            if (executor_tools::isGoalCancelled(gh)) {
+                hardware_->MoveBase(0.0, 0.0, 0.0);
+                return {false, "FAILED", "goal_cancelled_during_align", ErrorCode::CANCELLED};
+            }
 
             // Suavizar cabeza hacia 0 mientras gira la base
             cur_pan = cur_pan + alpha * (0.0 - cur_pan);

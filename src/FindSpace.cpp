@@ -1,4 +1,5 @@
 #include "executor_tools/FindSpace.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -48,8 +49,8 @@ FindSpace::FindSpace(const rclcpp::Node::SharedPtr &node,
 // =========================================================
 Result FindSpace::run(const std::string &argument,
                  const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active()) {
-    return {false, "FAILED", "goal_handle_inactive"};
+  if (executor_tools::isGoalCancelled(gh)) {
+    return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
   }
 
   // 1) Interpretamos el argumento del plan. En lugar de asumir que el
@@ -98,12 +99,20 @@ Result FindSpace::run(const std::string &argument,
                 "del escaneo %s",
                 space_target.sensor_settle_delay_sec,
                 space_target.mode.c_str());
-    std::this_thread::sleep_for(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::duration<double>(space_target.sensor_settle_delay_sec)));
+    if (!executor_tools::sleepInterruptible(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::duration<double>(space_target.sensor_settle_delay_sec)),
+            gh)) {
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
   }
 
   if (space_target.mode == "container" &&
       !precenterContainerWithOwl(gh, space_target)) {
+    if (executor_tools::isGoalCancelled(gh)) {
+      hardware_->MoveBase(0.0, 0.0, 0.0);
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
     // Si OWLv2 ve el contenedor pero esta demasiado lejos/lateral, avisamos
     // temprano. Ese mensaje sera la pista para que un nodo de navegacion
     // reaproxime al robot antes de volver a llamar find_space.
@@ -113,6 +122,10 @@ Result FindSpace::run(const std::string &argument,
   }
 
   if (space_target.mode == "shelf" && !preScanShelf(gh, space_target)) {
+    if (executor_tools::isGoalCancelled(gh)) {
+      hardware_->MoveBase(0.0, 0.0, 0.0);
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
     publishFeedback(gh, FindSpaceState::FAILED, "shelf_prescan_failed");
     hardware_->MoveBase(0.0, 0.0, 0.0);
     return {false, "FAILED", "shelf_prescan_failed"};
@@ -203,7 +216,7 @@ Result FindSpace::run(const std::string &argument,
   // anteriores a esta peticion y candidatos fuera de limites.
   // DEBUG: si aparece "ignorando TF vieja", el detector no genero una TF nueva
   // para este escaneo; revisar logs de container/table/shelf_drop_tf_node.
-  while (gh->is_active() && std::chrono::steady_clock::now() - start_time < max_wait) {
+  while (executor_tools::isGoalRunning(gh) && std::chrono::steady_clock::now() - start_time < max_wait) {
     ++attempts;
     if (space_target.mode == "container") {
       std::string container_result;
@@ -234,7 +247,9 @@ Result FindSpace::run(const std::string &argument,
                              "[FindSpace] ignorando TF vieja %s <- %s intento=%d %s",
                              target_frame.c_str(), space_frame.c_str(), attempts,
                              last_error.c_str());
-        std::this_thread::sleep_for(100ms);
+        if (!executor_tools::sleepInterruptible(100ms, gh)) {
+          break;
+        }
         continue;
       }
       if (!poseInBounds(tf)) {
@@ -249,7 +264,9 @@ Result FindSpace::run(const std::string &argument,
         RCLCPP_DEBUG(node_->get_logger(),
                      "[FindSpace] ignorando TF fuera de limites durante espera: %s",
                      last_error.c_str());
-        std::this_thread::sleep_for(100ms);
+        if (!executor_tools::sleepInterruptible(100ms, gh)) {
+          break;
+        }
         continue;
       }
       found = true;
@@ -264,14 +281,16 @@ Result FindSpace::run(const std::string &argument,
                    "[FindSpace] esperando TF %s <- %s intento=%d error=%s",
                    target_frame.c_str(), space_frame.c_str(), attempts,
                    last_error.c_str());
-      std::this_thread::sleep_for(100ms);
+      if (!executor_tools::sleepInterruptible(100ms, gh)) {
+        break;
+      }
     }
   }
 
-  if (!gh->is_active()) {
+  if (executor_tools::isGoalCancelled(gh)) {
     setSpaceTfNodeEnabled(enable_client, space_target.service_label, false);
     publishFeedback(gh, FindSpaceState::FAILED, "goal_cancelled");
-    return {false, "FAILED", "goal_cancelled"};
+    return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
   }
 
   if (!found) {

@@ -1,4 +1,5 @@
 #include "executor_tools/VerifyTake.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -42,8 +43,8 @@ Result VerifyTake::run(
   const std::string & argument,
   const std::shared_ptr<GoalHandle> & gh)
 {
-  if (!gh || !gh->is_active()) {
-    return {false, "FAILED", "goal_inactive"};
+  if (executor_tools::isGoalCancelled(gh)) {
+    return {false, "FAILED", "goal_inactive", ErrorCode::CANCELLED};
   }
 
   std::string category;

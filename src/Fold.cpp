@@ -1,4 +1,5 @@
 #include "executor_tools/Fold.hpp"
+#include "executor_tools/SkillUtils.hpp"
 #include <chrono>
 #include <thread>
 
@@ -19,8 +20,8 @@ Fold::Fold(const rclcpp::Node::SharedPtr&   node,
 Result Fold::run(const std::string&                 argument,
                  const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FoldState::READY, argument);
 
@@ -57,17 +58,17 @@ Result Fold::run(const std::string&                 argument,
 // ─────────────────────────────────────────────────────────────
 Result Fold::stepDetectCloth(const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh->is_active()) return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Orient head downward toward the table ─────────────────
     publishFeedback(gh, FoldState::LOOKING_AT_CLOTH);
     hardware_->MoveHead({0.0, HEAD_TILT_TABLE});
-    std::this_thread::sleep_for(800ms);
+    if (!executor_tools::sleepInterruptible(800ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Raise torso so both arms can comfortably reach the table surface ──
     publishFeedback(gh, FoldState::MOVING_TORSO);
     hardware_->MoveTorso(TORSO_FOLD_HEIGHT);
-    std::this_thread::sleep_for(1500ms);
+    if (!executor_tools::sleepInterruptible(1500ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Request cloth keypoints from vision ───────────────────
     publishFeedback(gh, FoldState::DETECTING_CLOTH);
@@ -111,7 +112,8 @@ Result Fold::stepDetectCloth(const std::shared_ptr<GoalHandle>& gh)
         if (!detected) {
             RCLCPP_WARN(node_->get_logger(),
                         "[Fold] Cloth detection failed (attempt %d/3)", attempt);
-            std::this_thread::sleep_for(300ms);
+            if (!executor_tools::sleepInterruptible(300ms, gh))
+                return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
         }
     }
 
@@ -129,7 +131,8 @@ Result Fold::stepDetectCloth(const std::shared_ptr<GoalHandle>& gh)
 
     // Refine head orientation toward cloth center so depth is stable
     hardware_->LookAt(cloth_center_);
-    std::this_thread::sleep_for(400ms);
+    if (!executor_tools::sleepInterruptible(400ms, gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     RCLCPP_INFO(node_->get_logger(),
                 "[Fold] Cloth detected. "
@@ -152,13 +155,13 @@ Result Fold::stepDetectCloth(const std::shared_ptr<GoalHandle>& gh)
 // ─────────────────────────────────────────────────────────────
 Result Fold::stepTakeSleeves(const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh->is_active()) return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     publishFeedback(gh, FoldState::APPROACHING_SLEEVES);
 
     // ── Pre-open grippers ─────────────────────────────────────
     hardware_->MoveLeftGripper("open");
     hardware_->MoveRightGripper("open");
-    std::this_thread::sleep_for(300ms);
+    if (!executor_tools::sleepInterruptible(300ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Move both arms simultaneously to sleeve positions ─────
     // Cartesian reference (world frame):
@@ -182,7 +185,7 @@ Result Fold::stepTakeSleeves(const std::shared_ptr<GoalHandle>& gh)
 
     // ── Close grippers to grip sleeves ────────────────────────
     publishFeedback(gh, FoldState::GRIPPING_SLEEVES);
-    std::this_thread::sleep_for(300ms);
+    if (!executor_tools::sleepInterruptible(300ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     bool lg_ok = hardware_->MoveLeftGripper("close");
     bool rg_ok = hardware_->MoveRightGripper("close");
@@ -192,7 +195,7 @@ Result Fold::stepTakeSleeves(const std::shared_ptr<GoalHandle>& gh)
         return {false, "FAILED", "sleeve_grip_failed"};
     }
 
-    std::this_thread::sleep_for(300ms);
+    if (!executor_tools::sleepInterruptible(300ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     return {true, "GRIPPING_SLEEVES", "sleeves_gripped"};
 }
 
@@ -204,7 +207,7 @@ Result Fold::stepTakeSleeves(const std::shared_ptr<GoalHandle>& gh)
 // ─────────────────────────────────────────────────────────────
 Result Fold::stepFoldSleeves(const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh->is_active()) return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Lift both arms ────────────────────────────────────────
     publishFeedback(gh, FoldState::LIFTING_SLEEVES);
@@ -223,7 +226,7 @@ Result Fold::stepFoldSleeves(const std::shared_ptr<GoalHandle>& gh)
         publishFeedback(gh, FoldState::FAILED, "sleeve_lift_arm_failed");
         return {false, "FAILED", "sleeve_lift_arm_failed"};
     }
-    std::this_thread::sleep_for(500ms);
+    if (!executor_tools::sleepInterruptible(500ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Fold LEFT sleeve inward ───────────────────────────────
     publishFeedback(gh, FoldState::FOLDING_LEFT_SLEEVE);
@@ -241,7 +244,7 @@ Result Fold::stepFoldSleeves(const std::shared_ptr<GoalHandle>& gh)
     }
 
     hardware_->MoveLeftGripper("open");
-    std::this_thread::sleep_for(400ms);
+    if (!executor_tools::sleepInterruptible(400ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Fold RIGHT sleeve inward ──────────────────────────────
     publishFeedback(gh, FoldState::FOLDING_RIGHT_SLEEVE);
@@ -258,7 +261,7 @@ Result Fold::stepFoldSleeves(const std::shared_ptr<GoalHandle>& gh)
     }
 
     hardware_->MoveRightGripper("open");
-    std::this_thread::sleep_for(400ms);
+    if (!executor_tools::sleepInterruptible(400ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     return {true, "FOLDING_RIGHT_SLEEVE", "sleeves_folded"};
 }
@@ -270,13 +273,13 @@ Result Fold::stepFoldSleeves(const std::shared_ptr<GoalHandle>& gh)
 // ─────────────────────────────────────────────────────────────
 Result Fold::stepTakeBottom(const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh->is_active()) return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     publishFeedback(gh, FoldState::APPROACHING_BOTTOM);
 
     // ── Pre-open grippers ─────────────────────────────────────
     hardware_->MoveLeftGripper("open");
     hardware_->MoveRightGripper("open");
-    std::this_thread::sleep_for(300ms);
+    if (!executor_tools::sleepInterruptible(300ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Move both arms to the bottom corners ──────────────────
     // Cartesian reference (world frame):
@@ -300,7 +303,7 @@ Result Fold::stepTakeBottom(const std::shared_ptr<GoalHandle>& gh)
 
     // ── Close grippers on the bottom edge ────────────────────
     publishFeedback(gh, FoldState::GRIPPING_BOTTOM);
-    std::this_thread::sleep_for(300ms);
+    if (!executor_tools::sleepInterruptible(300ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     bool lg_ok = hardware_->MoveLeftGripper("close");
     bool rg_ok = hardware_->MoveRightGripper("close");
@@ -310,7 +313,7 @@ Result Fold::stepTakeBottom(const std::shared_ptr<GoalHandle>& gh)
         return {false, "FAILED", "bottom_grip_failed"};
     }
 
-    std::this_thread::sleep_for(300ms);
+    if (!executor_tools::sleepInterruptible(300ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     return {true, "GRIPPING_BOTTOM", "bottom_gripped"};
 }
 
@@ -322,7 +325,7 @@ Result Fold::stepTakeBottom(const std::shared_ptr<GoalHandle>& gh)
 // ─────────────────────────────────────────────────────────────
 Result Fold::stepLiftAndAdvance(const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh->is_active()) return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     publishFeedback(gh, FoldState::LIFTING_AND_ADVANCING);
 
     // ── Lift both arms while holding the shirt bottom ─────────
@@ -341,7 +344,7 @@ Result Fold::stepLiftAndAdvance(const std::shared_ptr<GoalHandle>& gh)
         publishFeedback(gh, FoldState::FAILED, "bottom_lift_arm_failed");
         return {false, "FAILED", "bottom_lift_arm_failed"};
     }
-    std::this_thread::sleep_for(300ms);
+    if (!executor_tools::sleepInterruptible(300ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── Drive base forward to carry the lifted bottom over the shirt ──
     // Open-loop time-based drive: same pattern as Point::enable()
@@ -349,14 +352,14 @@ Result Fold::stepLiftAndAdvance(const std::shared_ptr<GoalHandle>& gh)
     // FORWARD_DISTANCE controls how far we advance; tune so the bottom
     // half drops aligned with the collar end of the shirt.
     if (!driveForward(FORWARD_DISTANCE, gh)) {
-        return {false, "FAILED", "base_advance_cancelled"};
+        return {false, "FAILED", "base_advance_cancelled", ErrorCode::CANCELLED};
     }
 
     // ── Release — deposit bottom half on top half ─────────────
     publishFeedback(gh, FoldState::RELEASING_BOTTOM);
     hardware_->MoveLeftGripper("open");
     hardware_->MoveRightGripper("open");
-    std::this_thread::sleep_for(400ms);
+    if (!executor_tools::sleepInterruptible(400ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     return {true, "RELEASING_BOTTOM", "bottom_released"};
 }
@@ -368,7 +371,7 @@ Result Fold::stepLiftAndAdvance(const std::shared_ptr<GoalHandle>& gh)
 // ─────────────────────────────────────────────────────────────
 Result Fold::stepReset(const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh->is_active()) return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     publishFeedback(gh, FoldState::RESETTING);
 
     hardware_->MoveBase(0.0, 0.0, 0.0);
@@ -381,7 +384,7 @@ Result Fold::stepReset(const std::shared_ptr<GoalHandle>& gh)
     hardware_->MoveTorso(0.0);        // TODO: define Justina's neutral torso height
     hardware_->MoveHead({0.0, 0.0});  // forward-looking, level
 
-    std::this_thread::sleep_for(500ms);
+    if (!executor_tools::sleepInterruptible(500ms, gh)) return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     return {true, "RESETTING", "robot_reset"};
 }
 
@@ -402,7 +405,7 @@ bool Fold::driveForward(double distance_m,
     while (rclcpp::ok() &&
            (node_->now() - start).seconds() < duration_s)
     {
-        if (!gh || !gh->is_active()) {
+        if (executor_tools::isGoalCancelled(gh)) {
             hardware_->MoveBase(0.0, 0.0, 0.0);
             return false;
         }

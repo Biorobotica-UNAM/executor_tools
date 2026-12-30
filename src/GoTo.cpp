@@ -1,4 +1,31 @@
 #include "executor_tools/GoTo.hpp"
+#include "executor_tools/SkillUtils.hpp"
+#include <algorithm>
+#include <cctype>
+
+namespace {
+std::string classifyNavigationErrorCode(const std::string& msg) {
+    std::string lower = msg;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.find("unknown") != std::string::npos ||
+        lower.find("not_found") != std::string::npos ||
+        lower.find("not found") != std::string::npos) {
+        return ErrorCode::UNKNOWN_LOCATION;
+    }
+    if (lower.find("bumper") != std::string::npos) {
+        return ErrorCode::BUMPER;
+    }
+    if (lower.find("timeout") != std::string::npos) {
+        return ErrorCode::TIMEOUT;
+    }
+    if (lower.find("service") != std::string::npos ||
+        lower.find("unavailable") != std::string::npos) {
+        return ErrorCode::SERVICE_UNAVAILABLE;
+    }
+    return ErrorCode::NAVIGATION_FAILED;
+}
+}  // namespace
 
 // =========================================================
 // Constructor
@@ -15,8 +42,13 @@ GoTo::GoTo(const rclcpp::Node::SharedPtr&     node,
 Result GoTo::run(const std::string&                 location_name,
                  const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
+
+    if (location_name.empty()) {
+        publishFeedback(gh, GoToState::FAILED, "empty_location");
+        return {false, "FAILED", "empty_location", ErrorCode::INVALID_ARGUMENT};
+    }
 
     // ── READY ─────────────────────────────────────────────
     publishFeedback(gh, GoToState::READY, location_name);
@@ -24,11 +56,17 @@ Result GoTo::run(const std::string&                 location_name,
 	// ── MOVING_TORSO ─────────────────────────────────────
     publishFeedback(gh, GoToState::MOVING_TORSO);
     hardware_->MoveHead({0.0, 0.0}, std::chrono::seconds(2));
+    if (executor_tools::isGoalCancelled(gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
     bool torso_moved = hardware_->MoveTorso(0.3);
     if (!torso_moved) {
         RCLCPP_WARN(node_->get_logger(),
                     "[go_to] MoveTorso failed before navigating to '%s'; continuing navigation anyway.",
                     location_name.c_str());
+    }
+    if (executor_tools::isGoalCancelled(gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     }
 
 	// ── MOVING_ARMS ─────────────────────────────────────
@@ -40,6 +78,9 @@ Result GoTo::run(const std::string&                 location_name,
                     "[go_to] MoveLeftArm failed before navigating to '%s'; continuing navigation anyway.",
                     location_name.c_str());
     }
+    if (executor_tools::isGoalCancelled(gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
 	bool right_arm_moved = hardware_->MoveRightArm({RIGHT_ARM_NAVIGATING[0], RIGHT_ARM_NAVIGATING[1], RIGHT_ARM_NAVIGATING[2],
 													RIGHT_ARM_NAVIGATING[3], RIGHT_ARM_NAVIGATING[4], RIGHT_ARM_NAVIGATING[5]});
 	if (!right_arm_moved) {
@@ -48,18 +89,28 @@ Result GoTo::run(const std::string&                 location_name,
                     location_name.c_str());
     }
 
+    if (executor_tools::isGoalCancelled(gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
+
     // ── NAVIGATING ────────────────────────────────────────
     publishFeedback(gh, GoToState::NAVIGATING, location_name);
 
     auto nav_result = navigation_->GoToDetailed(location_name);
 
+    if (executor_tools::isGoalCancelled(gh)) {
+        navigation_->CancelNavigation();
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
+
     // ── SUCCESS / FAILED ──────────────────────────────────
     if (nav_result.success) {
         publishFeedback(gh, GoToState::SUCCESS, location_name);
-        return {true, "SUCCESS", "arrived_at: " + location_name + ": " + nav_result.message};
+        return {true, "SUCCESS", "arrived_at: " + location_name + ": " + nav_result.message, ErrorCode::NONE};
     } else {
         publishFeedback(gh, GoToState::FAILED, location_name + ": " + nav_result.message);
-        return {false, "FAILED", "navigation_failed: " + location_name + ": " + nav_result.message};
+        return {false, "FAILED", "navigation_failed: " + location_name + ": " + nav_result.message,
+                classifyNavigationErrorCode(nav_result.message)};
     }
 }
 

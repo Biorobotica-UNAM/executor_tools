@@ -137,17 +137,20 @@ private:
   std::optional<SafeDropPose> readSafeDropPoseFromKnowledge(
       const DropTarget &drop_target, std::string &error) const;
   std::string resolveObjectName(const std::string &held_object) const;
-  std::string selectTip(const std::string &object_name) const;
+  std::string selectTip(const std::string &object_name,
+                        const std::string &arm_group) const;
   PoseStamped retractPose(const std::string &arm) const;
   std::vector<MotorStage> releaseMotorStages() const;
   std::vector<ReleasePoseCandidate> releasePoseCandidates() const;
-  bool orderReleaseJointSequence(const std::vector<std::string> &joint_names,
+  bool orderReleaseJointSequence(const std::string &arm_group,
+                                 const std::vector<std::string> &joint_names,
                                  std::vector<double> &waypoints) const;
-  bool buildReverseTrajectory(const std::vector<std::string> &joint_names,
+  bool buildReverseTrajectory(const std::string &arm_group,
+                              const std::vector<std::string> &joint_names,
                               const std::vector<double> &source_waypoints,
                               std::vector<double> &reversed_waypoints) const;
   std::size_t maxRemainingReleaseBlocks() const;
-  std::string motorJointName(std::size_t motor) const;
+  std::string motorJointName(const std::string &arm_group, std::size_t motor) const;
   bool moveBase(double distance_m, const std::shared_ptr<GoalHandle> &gh);
 
   DropTarget resolveDropTargetFromLastFindSpace(const std::string &argument) const;
@@ -170,7 +173,4 @@ private:
   std::shared_ptr<HRI> hri_;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
-  std::string arm_group_;
-  std::vector<std::string> joint_names_;
-  std::vector<double> waypoints_;
 };

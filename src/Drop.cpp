@@ -1,4 +1,5 @@
 	#include "executor_tools/Drop.hpp"
+	#include "executor_tools/SkillUtils.hpp"
 
 	#include <algorithm>
 	#include <cctype>
@@ -67,7 +68,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 	  const auto start = node_->now();
 
 	  while (rclcpp::ok() && (node_->now() - start).seconds() < duration_s) {
-		if (!gh->is_active()) {
+		if (executor_tools::isGoalCancelled(gh)) {
 		  hardware_->MoveBase(0.0, 0.0, 0.0);
 		  return false;
 		}
@@ -81,8 +82,8 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 
 	Result Drop::run(const std::string &argument,
 		             const std::shared_ptr<GoalHandle> &gh) {
-	  if (!gh || !gh->is_active()) {
-		return {false, "FAILED", "goal_handle_inactive"};
+	  if (executor_tools::isGoalCancelled(gh)) {
+		return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 	  }
 
       // ── FLOOR DROP (caso especial) ────────────────────────────────────────────
@@ -97,51 +98,53 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
         publishFeedback(gh, DropState::FLOOR_EXTENDING_ARM);
         if (!move_left_arm(LEFT_FLOOR_ARM_EXTEND)) {
           publishFeedback(gh, DropState::FAILED, "floor_extend_arm_failed");
-          return {false, "FAILED", "floor_extend_arm_failed"};
+          return {false, "FAILED", "floor_extend_arm_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         publishFeedback(gh, DropState::FLOOR_LOWERING_TORSO);
         if (!hardware_->MoveTorso(0.1)) {
           publishFeedback(gh, DropState::FAILED, "floor_lower_torso_failed");
-          return {false, "FAILED", "floor_lower_torso_failed"};
+          return {false, "FAILED", "floor_lower_torso_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         publishFeedback(gh, DropState::FLOOR_OPENING_GRIPPER);
         if (!hardware_->MoveLeftGripper("open")) {
           publishFeedback(gh, DropState::FAILED, "floor_open_gripper_failed");
-          return {false, "FAILED", "floor_open_gripper_failed"};
+          return {false, "FAILED", "floor_open_gripper_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         publishFeedback(gh, DropState::FLOOR_TILTING_GRIPPER);
         if (!move_left_arm(LEFT_FLOOR_ARM_TILT)) {
           publishFeedback(gh, DropState::FAILED, "floor_tilt_arm_failed");
-          return {false, "FAILED", "floor_tilt_arm_failed"};
+          return {false, "FAILED", "floor_tilt_arm_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         knowledge_->update_world_state("robot", "", "left_hand", "nothing");
 
-		sleep(2.0); // espera a que el objeto caiga y no lo detecte como obstrucción al retraer
+        if (!executor_tools::sleepInterruptible(std::chrono::milliseconds(2000), gh)) {
+          return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+        } // espera a que el objeto caiga y no lo detecte como obstrucción al retraer
 
         publishFeedback(gh, DropState::FLOOR_RAISING_TORSO);
         if (!hardware_->MoveTorso(0.3)) {
           publishFeedback(gh, DropState::FAILED, "floor_raise_torso_failed");
-          return {false, "FAILED", "floor_raise_torso_failed"};
+          return {false, "FAILED", "floor_raise_torso_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         publishFeedback(gh, DropState::FLOOR_CLOSING_GRIPPER);
         if (!hardware_->MoveLeftGripper("close")) {
           publishFeedback(gh, DropState::FAILED, "floor_close_gripper_failed");
-          return {false, "FAILED", "floor_close_gripper_failed"};
+          return {false, "FAILED", "floor_close_gripper_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         publishFeedback(gh, DropState::FLOOR_RESETTING_ARM);
         if (!move_left_arm(FLOOR_ARM_RESET)) {
           publishFeedback(gh, DropState::FAILED, "floor_reset_arm_failed");
-          return {false, "FAILED", "floor_reset_arm_failed"};
+          return {false, "FAILED", "floor_reset_arm_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         publishFeedback(gh, DropState::SUCCESS, "left_arm");
-        return {true, "SUCCESS", "floor_drop_completed"};
+        return {true, "SUCCESS", "floor_drop_completed", ErrorCode::NONE};
       }
 
 	  const DropTarget drop_target = resolveDropTargetFromLastFindSpace(argument);
@@ -159,7 +162,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 
 	  if (!left_object.is_string() || !right_object.is_string()) {
 		publishFeedback(gh, DropState::FAILED, "invalid_hand_state");
-		return {false, "FAILED", "invalid_hand_state"};
+		return {false, "FAILED", "invalid_hand_state", ErrorCode::ARM_UNAVAILABLE};
 	  }
 
 	  std::string hand_error;
@@ -167,12 +170,14 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		                           right_object.get<std::string>(), hand_error);
 	  if (!held) {
 		publishFeedback(gh, DropState::FAILED, hand_error);
-		return {false, "FAILED", hand_error};
+		return {false, "FAILED", hand_error, ErrorCode::ARM_UNAVAILABLE};
 	  }
 
-	  arm_group_ = held->arm_group;
+	  const std::string arm_group = held->arm_group;
+	  std::vector<std::string> joint_names;
+	  std::vector<double> waypoints;
 	  const std::string object_name = resolveObjectName(held->value);
-	  const std::string tip = selectTip(object_name);
+	  const std::string tip = selectTip(object_name, arm_group);
 
 	  // Si Drop queda fuera de rango, supervisor_manager inyecta
 	  // approach safe_drop_1. Guardamos aqui que objeto/mano motivaron ese
@@ -190,7 +195,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 
 	  RCLCPP_INFO(node_->get_logger(),
 		          "[Drop] soltando object='%s' hand=%s arm=%s tip=%s target=%s",
-		          held->value.c_str(), held->hand.c_str(), arm_group_.c_str(),
+		          held->value.c_str(), held->hand.c_str(), arm_group.c_str(),
 		          tip.c_str(), drop_target.frame.c_str());
 
 	  hardware_->MoveBase(0.0, 0.0, 0.0);
@@ -202,7 +207,8 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		            "[Drop] no se pudo obtener pose segura desde TF/knowledge: %s",
 		            pose_error.c_str());
 		publishFeedback(gh, DropState::FAILED, pose_error);
-		return {false, "FAILED", pose_error};
+		return {false, "FAILED", pose_error,
+		        pose_error == "goal_cancelled" ? ErrorCode::CANCELLED : ErrorCode::TF_ERROR};
 	  }
 
 	  publishFeedback(gh, DropState::VALIDATE_DROP_TF,
@@ -217,7 +223,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		    << " mode=" << drop_target.mode << " source=" << safe_pose->source;
 		publishFeedback(gh, DropState::FAILED, oss.str());
 		RCLCPP_WARN(node_->get_logger(), "[Drop] %s", oss.str().c_str());
-		return {false, "FAILED", "pose_out_of_range"};
+		return {false, "FAILED", "pose_out_of_range", ErrorCode::POSE_OUT_OF_RANGE};
 	  }
 
 	  auto release_center_pose = safe_pose->pose;
@@ -244,7 +250,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 
 	  const bool torso_ok = hardware_->MoveTorso(0.3);
 	  const bool prepare_arm_ok =
-		  (arm_group_ == "left_arm_group")
+		  (arm_group == "left_arm_group")
 		      ? hardware_->MoveLeftArm({PREPARE_POSE[0], PREPARE_POSE[1],
 		                                PREPARE_POSE[2], PREPARE_POSE[3],
 		                                PREPARE_POSE[4], PREPARE_POSE[5]})
@@ -254,12 +260,12 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 
 	  if (!torso_ok || !prepare_arm_ok) {
 		publishFeedback(gh, DropState::FAILED, "invalid_preparation_pose");
-		return {false, "FAILED", "invalid_preparation_pose"};
+		return {false, "FAILED", "invalid_preparation_pose", ErrorCode::HARDWARE_ERROR};
 	  }
 
-	  if (!gh->is_active()) {
+	  if (executor_tools::isGoalCancelled(gh)) {
 		publishFeedback(gh, DropState::FAILED, "goal_cancelled");
-		return {false, "FAILED", "goal_cancelled"};
+		return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 	  }
 
 	  publishFeedback(gh, DropState::PLANNING_RELEASE);
@@ -291,7 +297,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		            candidate_pose.pose.orientation.w);
 
 		ok = manipulation_->PlanTrajectory(
-		    candidate_pose, arm_group_, tip, joint_names_, waypoints_, msg, true,
+		    candidate_pose, arm_group, tip, joint_names, waypoints, msg, true,
 		    release_center_pose, 0.14, 0.24);
 
 		if (ok) {
@@ -306,41 +312,41 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		            "Drop release candidate failed: '%s' planner_message='%s'",
 		            candidate.label.c_str(), msg.c_str());
 
-		if (!gh->is_active()) {
+		if (executor_tools::isGoalCancelled(gh)) {
 		  publishFeedback(gh, DropState::FAILED, "goal_cancelled");
-		  return {false, "FAILED", "goal_cancelled"};
+		  return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 		}
 	  }
 
 	  if (!ok) {
 		publishFeedback(gh, DropState::FAILED, msg);
-		return {false, "FAILED", msg};
+		return {false, "FAILED", msg, ErrorCode::PLANNING_FAILED};
 	  }
 
-	  orderReleaseJointSequence(joint_names_, waypoints_);
-	  const auto release_joint_names = joint_names_;
-	  const auto release_waypoints = waypoints_;
+	  orderReleaseJointSequence(arm_group, joint_names, waypoints);
+	  const auto release_joint_names = joint_names;
+	  const auto release_waypoints = waypoints;
 
-	  if (!gh->is_active()) {
+	  if (executor_tools::isGoalCancelled(gh)) {
 		publishFeedback(gh, DropState::FAILED, "goal_cancelled");
-		return {false, "FAILED", "goal_cancelled"};
+		return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 	  }
 
 	  publishFeedback(gh, DropState::EXECUTING_RELEASE);
-	  ok = manipulation_->FollowTrajectory(arm_group_, joint_names_, waypoints_, msg);
+	  ok = manipulation_->FollowTrajectory(arm_group, joint_names, waypoints, msg);
 	  if (!ok) {
 		publishFeedback(gh, DropState::FAILED, msg);
-		return {false, "FAILED", msg};
+		return {false, "FAILED", msg, ErrorCode::HARDWARE_ERROR};
 	  }
 
-	  if (!gh->is_active()) {
+	  if (executor_tools::isGoalCancelled(gh)) {
 		publishFeedback(gh, DropState::FAILED, "goal_cancelled");
-		return {false, "FAILED", "goal_cancelled"};
+		return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 	  }
 
 	  publishFeedback(gh, DropState::MOVING_FORWARD);
 	  if (!moveBase(MOVE_DISTANCE_M, gh)) {
-		return {false, "FAILED", "goal_cancelled_during_moving_forward"};
+		return {false, "FAILED", "goal_cancelled_during_moving_forward", ErrorCode::CANCELLED};
 	  }
 
 	  publishFeedback(gh, DropState::OPENING_GRIPPER);
@@ -349,7 +355,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		                              : hardware_->MoveRightGripper("open");
 	  if (!gripper_ok) {
 		publishFeedback(gh, DropState::FAILED, "gripper_open_failed");
-		return {false, "FAILED", "gripper_open_failed"};
+		return {false, "FAILED", "gripper_open_failed", ErrorCode::HARDWARE_ERROR};
 	  }
 
 	  publishFeedback(gh, DropState::REPORTING_OCCUPANCY);
@@ -357,27 +363,27 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		  knowledge_->update_world_state("robot", "", held->hand, "nothing");
 	  if (!report_ok) {
 		publishFeedback(gh, DropState::FAILED, "report_object_failed");
-		return {false, "FAILED", "report_object_failed"};
+		return {false, "FAILED", "report_object_failed", ErrorCode::SERVICE_UNAVAILABLE};
 	  }
 
 	  publishFeedback(gh, DropState::MOVING_BACKWARD);
 	  if (!moveBase(-MOVE_DISTANCE_M, gh)) {
-		return {false, "FAILED", "goal_cancelled_during_moving_backward"};
+		return {false, "FAILED", "goal_cancelled_during_moving_backward", ErrorCode::CANCELLED};
 	  }
 
 	  publishFeedback(gh, DropState::PLANNING_RETRACT);
-	  const auto home = retractPose(arm_group_);
+	  const auto home = retractPose(arm_group);
 	  if (!hri_->Say("Planning retract")) {
 		publishFeedback(gh, DropState::PLANNING_RETRACT, "say_failed");
 	  }
 
 	  std::vector<double> reverse_waypoints;
-	  ok = buildReverseTrajectory(release_joint_names, release_waypoints,
+	  ok = buildReverseTrajectory(arm_group, release_joint_names, release_waypoints,
 		                          reverse_waypoints);
 
 	  if (ok) {
-		joint_names_ = release_joint_names;
-		waypoints_ = reverse_waypoints;
+		joint_names = release_joint_names;
+		waypoints = reverse_waypoints;
 		msg = "Using reversed release trajectory for retract";
 		RCLCPP_INFO(node_->get_logger(), "%s", msg.c_str());
 	  } else {
@@ -391,8 +397,8 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		            target_pose.pose.position.x, target_pose.pose.position.y,
 		            target_pose.pose.position.z, 0.26, 0.40);
 
-		ok = manipulation_->PlanTrajectory(home, arm_group_, tip, joint_names_,
-		                                   waypoints_, msg, true, target_pose, 0.26,
+		ok = manipulation_->PlanTrajectory(home, arm_group, tip, joint_names,
+		                                   waypoints, msg, true, target_pose, 0.26,
 		                                   0.40);
 
 		if (!ok) {
@@ -402,33 +408,33 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		              "exclusion radius_xy=%.3f height_z=%.3f",
 		              msg.c_str(), 0.34, 0.50);
 
-		  ok = manipulation_->PlanTrajectory(home, arm_group_, tip, joint_names_,
-		                                     waypoints_, msg, true, target_pose,
+		  ok = manipulation_->PlanTrajectory(home, arm_group, tip, joint_names,
+		                                     waypoints, msg, true, target_pose,
 		                                     0.34, 0.50);
 		}
 	  }
 
 	  if (!ok) {
 		publishFeedback(gh, DropState::FAILED, msg);
-		return {false, "FAILED", msg};
+		return {false, "FAILED", msg, ErrorCode::PLANNING_FAILED};
 	  }
 
-	  if (!gh->is_active()) {
+	  if (executor_tools::isGoalCancelled(gh)) {
 		publishFeedback(gh, DropState::FAILED, "goal_cancelled");
-		return {false, "FAILED", "goal_cancelled"};
+		return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 	  }
 
 	  publishFeedback(gh, DropState::EXECUTING_RETRACT);
-	  ok = manipulation_->FollowTrajectory(arm_group_, joint_names_, waypoints_, msg);
+	  ok = manipulation_->FollowTrajectory(arm_group, joint_names, waypoints, msg);
 	  if (!ok) {
 		publishFeedback(gh, DropState::FAILED, msg);
-		return {false, "FAILED", msg};
+		return {false, "FAILED", msg, ErrorCode::HARDWARE_ERROR};
 	  }
 
 	  publishFeedback(gh, DropState::PREPARING_TRANSPORT);
 	  const bool transport_torso_ok = hardware_->MoveTorso(0.3);
 	  const bool transport_arm_ok =
-		  (arm_group_ == "left_arm_group")
+		  (arm_group == "left_arm_group")
 		      ? hardware_->MoveLeftArm({TRANSPORT_POSE[0], TRANSPORT_POSE[1],
 		                                TRANSPORT_POSE[2], TRANSPORT_POSE[3],
 		                                TRANSPORT_POSE[4], TRANSPORT_POSE[5]})
@@ -438,16 +444,16 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 
 	  if (!transport_torso_ok || !transport_arm_ok) {
 		publishFeedback(gh, DropState::FAILED, "transport_pose_failed");
-		return {false, "FAILED", "transport_pose_failed"};
+		return {false, "FAILED", "transport_pose_failed", ErrorCode::HARDWARE_ERROR};
 	  }
 
-	  if (!gh->is_active()) {
+	  if (executor_tools::isGoalCancelled(gh)) {
 		publishFeedback(gh, DropState::FAILED, "goal_cancelled");
-		return {false, "FAILED", "goal_cancelled"};
+		return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 	  }
 
-	  publishFeedback(gh, DropState::SUCCESS, arm_group_);
-	  return {true, "SUCCESS", arm_group_ + "_drop_completed"};
+	  publishFeedback(gh, DropState::SUCCESS, arm_group);
+	  return {true, "SUCCESS", arm_group + "_drop_completed", ErrorCode::NONE};
 	}
 
 	std::optional<Drop::HeldObject> Drop::selectHeldObject(
@@ -607,7 +613,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 	  std::string last_error;
 	  int attempts = 0;
 	  const auto start_time = std::chrono::steady_clock::now();
-	  while (gh->is_active() && std::chrono::steady_clock::now() - start_time < 3s) {
+	  while (executor_tools::isGoalRunning(gh) && std::chrono::steady_clock::now() - start_time < 3s) {
 		++attempts;
 		try {
 		  tf = tf_buffer_->lookupTransform(target_frame, drop_target.frame,
@@ -618,11 +624,14 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		  return safe_pose;
 		} catch (const tf2::TransformException &ex) {
 		  last_error = ex.what();
-		  std::this_thread::sleep_for(100ms);
+		  if (!executor_tools::sleepInterruptible(100ms, gh)) {
+			error = "goal_cancelled";
+			return std::nullopt;
+		  }
 		}
 	  }
 
-	  if (!gh->is_active()) {
+	  if (executor_tools::isGoalCancelled(gh)) {
 		error = "goal_cancelled";
 		return std::nullopt;
 	  }
@@ -725,9 +734,10 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 	  return fallback.empty() ? held_object : fallback;
 	}
 
-	std::string Drop::selectTip(const std::string &object_name) const {
+	std::string Drop::selectTip(const std::string &object_name,
+		                        const std::string &arm_group) const {
 	  const bool is_pinch = PINCH_OBJECTS.count(normalizeToken(object_name)) > 0;
-	  if (arm_group_ == "left_arm_group") {
+	  if (arm_group == "left_arm_group") {
 		return is_pinch ? "left_pinch_object_link" : "left_grab_object_link";
 	  }
 	  return is_pinch ? "right_pinch_object_link" : "right_grab_object_link";
@@ -748,6 +758,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 	}
 
 	bool Drop::orderReleaseJointSequence(
+		const std::string &arm_group,
 		const std::vector<std::string> &joint_names,
 		std::vector<double> &waypoints) const {
 	  if (joint_names.empty() || waypoints.empty()) {
@@ -797,7 +808,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 		}
 
 		for (const auto motor : stage.motors) {
-		  const std::string joint_name = motorJointName(motor);
+		  const std::string joint_name = motorJointName(arm_group, motor);
 		  if (joint_name.empty()) {
 		    RCLCPP_WARN(node_->get_logger(),
 		                "Cannot order release joints: motor %zu has no joint "
@@ -916,8 +927,9 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 	  return 4;
 	}
 
-	std::string Drop::motorJointName(std::size_t motor) const {
-	  const bool left = arm_group_ == "left_arm_group";
+	std::string Drop::motorJointName(const std::string &arm_group,
+		                             std::size_t motor) const {
+	  const bool left = arm_group == "left_arm_group";
 
 		  switch (motor) {
 		  case 0:
@@ -938,6 +950,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 	}
 
 	bool Drop::buildReverseTrajectory(
+		const std::string &arm_group,
 		const std::vector<std::string> &joint_names,
 		const std::vector<double> &source_waypoints,
 		std::vector<double> &reversed_waypoints) const {
@@ -976,7 +989,7 @@ Drop::Drop(const rclcpp::Node::SharedPtr &node,
 	  }
 
 	  const std::string wrist_joint =
-		  (arm_group_ == "left_arm_group") ? "l_wrist_joint" : "r_wrist_joint";
+		  (arm_group == "left_arm_group") ? "l_wrist_joint" : "r_wrist_joint";
 	  const auto wrist_it =
 		  std::find(joint_names.begin(), joint_names.end(), wrist_joint);
 

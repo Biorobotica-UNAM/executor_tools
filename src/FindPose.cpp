@@ -1,5 +1,6 @@
 #include "executor_tools/FindPose.hpp"
 #include "executor_tools/Result.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -58,13 +59,11 @@ navigationPoseFromPoint(const geometry_msgs::msg::PointStamped &point,
 FindPose::FindPose(const rclcpp::Node::SharedPtr &node,
                    const std::shared_ptr<Hardware> &hardware,
                    const std::shared_ptr<HRI> &hri,
-                   const std::shared_ptr<Knowledge> &knowledge,
-                   const PoseBuffer &customer_pose_map)
+                   const std::shared_ptr<Knowledge> &knowledge)
     : node_(node),
       hardware_(hardware),
       hri_(hri),
-      knowledge_(knowledge),
-      customer_pose_map_(customer_pose_map) {
+      knowledge_(knowledge) {
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(node_->get_clock());
   tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
   if (!node_->has_parameter("approach.person_distance_m")) {
@@ -79,14 +78,14 @@ FindPose::FindPose(const rclcpp::Node::SharedPtr &node,
 
 Result FindPose::run(const std::string &argument,
                      const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_inactive", ErrorCode::CANCELLED};
 
   publishFeedback(gh, FindPoseState::READY, argument);
 
   if (argument.empty()) {
     publishFeedback(gh, FindPoseState::FAILED, "empty_argument");
-    return {false, "FAILED", "empty_argument"};
+    return {false, "FAILED", "empty_argument", ErrorCode::INVALID_ARGUMENT};
   }
 
   std::string action_type;
@@ -94,15 +93,17 @@ Result FindPose::run(const std::string &argument,
   parseArgument(argument, action_type, human_index);
 
   for (const auto &[pan, tilt] : scan_poses_) {
-    if (!gh->is_active())
-      return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FindPoseState::MOVING_HEAD);
     hardware_->MoveHead({pan, tilt});
-    std::this_thread::sleep_for(1500ms);
+    if (!executor_tools::sleepInterruptible(1500ms, gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FindPoseState::STABILIZING);
-    std::this_thread::sleep_for(500ms);
+    if (!executor_tools::sleepInterruptible(500ms, gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FindPoseState::DETECTING, action_type);
 
@@ -111,6 +112,9 @@ Result FindPose::run(const std::string &argument,
 
     const bool success =
         hri_->FindPose(action_type, "any", out_direction, out_point);
+
+    if (executor_tools::isGoalCancelled(gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     if (success) {
 
@@ -124,7 +128,8 @@ Result FindPose::run(const std::string &argument,
 
       publishFeedback(gh, FindPoseState::LOOKING_AT_TARGET, out_direction);
       hardware_->LookAt(out_point);
-      std::this_thread::sleep_for(1500ms);
+      if (!executor_tools::sleepInterruptible(1500ms, gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
       publishFeedback(gh, FindPoseState::UPDATING, out_direction);
       const double person_standoff_m =
@@ -145,17 +150,18 @@ Result FindPose::run(const std::string &argument,
       nav.pose.orientation.w);
 
       updateHumanPose(action_type, human_index, out_direction, out_point, nav);
-      updateCustomerPoseBuffer(out_point);
+      updateCustomerMapPose(human_index, out_point);
 
       publishFeedback(gh, FindPoseState::SUCCESS, out_direction);
       return {true, "SUCCESS",
               "human_" + action_type + "_" + human_index + "_found_at_" +
-                  out_direction};
+                  out_direction,
+              ErrorCode::NONE};
     }
   }
 
   publishFeedback(gh, FindPoseState::FAILED, action_type);
-  return {false, "FAILED", action_type + "_pose_not_found"};
+  return {false, "FAILED", action_type + "_pose_not_found", ErrorCode::NOT_FOUND};
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -207,9 +213,10 @@ void FindPose::updateHumanPose(const std::string &action_type,
       //nav.header.frame_id.empty() ? "base_link" : nav.header.frame_id);
 }
 
-void FindPose::updateCustomerPoseBuffer(
+void FindPose::updateCustomerMapPose(
+    const std::string &index,
     const geometry_msgs::msg::PointStamped &point) {
-  if (!customer_pose_map_) {
+  if (!knowledge_) {
     return;
   }
 
@@ -227,22 +234,17 @@ void FindPose::updateCustomerPoseBuffer(
       point_in_map = transformed_point;
     }
 
-    geometry_msgs::msg::PoseStamped pose;
-    pose.header = point_in_map.header;
-    pose.header.stamp = node_->now();
-    pose.pose.position = point_in_map.point;
-    pose.pose.position.z = 0.0;
-    pose.pose.orientation.w = 1.0;
-
-    *customer_pose_map_ = pose;
+    nlohmann::json map_pose = {
+        point_in_map.point.x, point_in_map.point.y, 0.0, 0.0, 0.0, 0.0, 1.0};
+    knowledge_->update_world_state("customer", index, "map_pose",
+                                   map_pose.dump());
 
     RCLCPP_INFO(node_->get_logger(),
-                "[find_pose] buffered customer pose in map: [%.3f %.3f %.3f]",
-                pose.pose.position.x,
-                pose.pose.position.y,
-                pose.pose.position.z);
+                "[find_pose] stored customer_%s map_pose: [%.3f %.3f 0.000]",
+                index.c_str(),
+                point_in_map.point.x,
+                point_in_map.point.y);
   } catch (const tf2::TransformException &ex) {
-    customer_pose_map_->reset();
     RCLCPP_WARN(node_->get_logger(),
                 "[find_pose] could not transform detected point from '%s' to map: %s",
                 point_in_map.header.frame_id.c_str(),

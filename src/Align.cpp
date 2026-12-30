@@ -1,4 +1,5 @@
 #include "executor_tools/Align.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -19,21 +20,21 @@ Align::Align(const rclcpp::Node::SharedPtr &node,
 // =========================================================
 Result Align::run(const std::string &argument,
                   const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_handle_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
   publishFeedback(gh, AlignState::READY, argument);
 
   publishFeedback(gh, AlignState::MOVING_TORSO);
   if (!hardware_->MoveTorso(0.3)) {
     publishFeedback(gh, AlignState::FAILED, "move_torso_failed");
-    return {false, "FAILED", "move_torso_failed"};
+    return {false, "FAILED", "move_torso_failed", ErrorCode::HARDWARE_ERROR};
   }
 
   publishFeedback(gh, AlignState::MOVING_HEAD);
   if (!hardware_->MoveHead({0.0, -0.6})) {
     publishFeedback(gh, AlignState::FAILED, "move_head_failed");
-    return {false, "FAILED", "move_head_failed"};
+    return {false, "FAILED", "move_head_failed", ErrorCode::HARDWARE_ERROR};
   }
 
   // ── Parámetros del controlador ──────────────────────────────────────────
@@ -66,13 +67,13 @@ Result Align::run(const std::string &argument,
   auto start_time = std::chrono::steady_clock::now();
   int stable_count = 0;
 
-  while (gh->is_active()) {
+  while (executor_tools::isGoalRunning(gh)) {
 
     // ── Timeout ─────────────────────────────────────────────────────────────
     if (std::chrono::steady_clock::now() - start_time > kMaxDuration) {
       hardware_->MoveBase(0.0, 0.0, 0.0);
       publishFeedback(gh, AlignState::FAILED, "timeout");
-      return {false, "FAILED", "timeout"};
+      return {false, "FAILED", "timeout", ErrorCode::TIMEOUT};
     }
 
     // ── Medición del error angular ──────────────────────────────────────────
@@ -112,7 +113,7 @@ Result Align::run(const std::string &argument,
       hardware_->MoveBase(0.0, 0.0, 0.0); // mantener quieto mientras se confirma
       if (stable_count >= kStableRequired) {
         publishFeedback(gh, AlignState::SUCCESS);
-        return {true, "SUCCESS", "aligned"};
+        return {true, "SUCCESS", "aligned", ErrorCode::NONE};
       }
       rate.sleep();
       continue;
@@ -144,7 +145,7 @@ Result Align::run(const std::string &argument,
   // Goal cancelado externamente
   hardware_->MoveBase(0.0, 0.0, 0.0);
   publishFeedback(gh, AlignState::FAILED, "goal_cancelled");
-  return {false, "FAILED", "goal_cancelled"};
+  return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 }
 
 // =========================================================

@@ -1,4 +1,5 @@
 #include "executor_tools/FindSpace.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -444,7 +445,7 @@ bool FindSpace::preScanShelf(const std::shared_ptr<GoalHandle> &gh,
 
   int step_index = 0;
   for (const auto &step : steps) {
-    if (!gh->is_active()) {
+    if (executor_tools::isGoalCancelled(gh)) {
       return false;
     }
     publishFeedback(
@@ -467,10 +468,13 @@ bool FindSpace::preScanShelf(const std::shared_ptr<GoalHandle> &gh,
       publishBasePulse(step.vx, step.vy, step.wz,
                        std::chrono::milliseconds(step.pulse_ms));
     }
-    std::this_thread::sleep_for(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::duration<double>(
-                space_target.sensor_settle_delay_sec)));
+    if (!executor_tools::sleepInterruptible(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::duration<double>(
+                    space_target.sensor_settle_delay_sec)),
+            gh)) {
+      return false;
+    }
   }
 
   if (!hardware_->MoveHead({0.0, space_target.head_pitch})) {
@@ -478,10 +482,13 @@ bool FindSpace::preScanShelf(const std::shared_ptr<GoalHandle> &gh,
                 "[FindSpace] fallo al regresar cabeza a postura de shelf");
     return false;
   }
-  std::this_thread::sleep_for(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::duration<double>(
-              space_target.sensor_settle_delay_sec)));
+  if (!executor_tools::sleepInterruptible(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::duration<double>(
+                  space_target.sensor_settle_delay_sec)),
+          gh)) {
+    return false;
+  }
   return true;
 }
 
@@ -496,7 +503,7 @@ bool FindSpace::waitForFreshShelfTf(
   const auto start_time = std::chrono::steady_clock::now();
   int attempts = 0;
 
-  while (gh->is_active() &&
+  while (executor_tools::isGoalRunning(gh) &&
          std::chrono::steady_clock::now() - start_time < max_wait) {
     ++attempts;
     try {
@@ -508,7 +515,9 @@ bool FindSpace::waitForFreshShelfTf(
                      std::to_string(tf_stamp.seconds()) +
                      " request_stamp=" +
                      std::to_string(request_stamp.seconds());
-        std::this_thread::sleep_for(100ms);
+        if (!executor_tools::sleepInterruptible(100ms, gh)) {
+          return false;
+        }
         continue;
       }
 
@@ -523,7 +532,9 @@ bool FindSpace::waitForFreshShelfTf(
                      std::to_string(x) + " y=" + std::to_string(y) +
                      " z=" + std::to_string(z) +
                      " dist_xy=" + std::to_string(distance_xy);
-        std::this_thread::sleep_for(100ms);
+        if (!executor_tools::sleepInterruptible(100ms, gh)) {
+          return false;
+        }
         continue;
       }
 
@@ -534,7 +545,9 @@ bool FindSpace::waitForFreshShelfTf(
       return true;
     } catch (const tf2::TransformException &ex) {
       last_error = ex.what();
-      std::this_thread::sleep_for(100ms);
+      if (!executor_tools::sleepInterruptible(100ms, gh)) {
+        return false;
+      }
     }
   }
 
@@ -613,9 +626,12 @@ bool FindSpace::refineShelfAlignment(
                   "[FindSpace] fallo al regresar cabeza tras alineacion shelf");
       return false;
     }
-    std::this_thread::sleep_for(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::duration<double>(space_target.sensor_settle_delay_sec)));
+    if (!executor_tools::sleepInterruptible(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::duration<double>(space_target.sensor_settle_delay_sec)),
+            gh)) {
+      return false;
+    }
 
     const rclcpp::Time request_stamp = node_->now();
     if (!setSpaceTfNodeEnabled(enable_client, space_target.service_label, true)) {

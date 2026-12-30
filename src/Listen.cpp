@@ -20,6 +20,7 @@
  */
 
 #include "executor_tools/Listen.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -45,8 +46,8 @@ Listen::Listen(const rclcpp::Node::SharedPtr &node,
 
 Result Listen::run(const std::string &argument,
                    const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_handle_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
   // ── READY ──────────────────────────────────────────────
   publishFeedback(gh, ListenState::READY, argument);
@@ -58,7 +59,7 @@ Result Listen::run(const std::string &argument,
 
   if (!parseArgument(argument, category, index, attribute, mode)) {
     publishFeedback(gh, ListenState::FAILED, "invalid_argument: " + argument);
-    return {false, "FAILED", "invalid_argument: " + argument};
+    return {false, "FAILED", "invalid_argument: " + argument, ErrorCode::INVALID_ARGUMENT};
   }
 
   // ── LISTENING ──────────────────────────────────────────
@@ -66,9 +67,14 @@ Result Listen::run(const std::string &argument,
 
   const std::string speech = hri_->Listen("", 20s);
 
+  if (executor_tools::isGoalCancelled(gh)) {
+    publishFeedback(gh, ListenState::FAILED, "goal_cancelled");
+    return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+  }
+
   if (speech.empty()) {
     publishFeedback(gh, ListenState::FAILED, "listen_failed");
-    return {false, "FAILED", "listen_failed"};
+    return {false, "FAILED", "listen_failed", ErrorCode::NO_SPEECH};
   }
 
   RCLCPP_INFO(node_->get_logger(), "Heard: %s", speech.c_str());
@@ -79,10 +85,15 @@ Result Listen::run(const std::string &argument,
   const std::vector<std::string> entities =
       extractEntityWithRetry(speech, attribute, gh);
 
+  if (executor_tools::isGoalCancelled(gh)) {
+    publishFeedback(gh, ListenState::FAILED, "goal_cancelled");
+    return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+  }
+
   if (entities.empty()) {
     publishFeedback(gh, ListenState::FAILED,
                     "entity_not_found: category=" + attribute);
-    return {false, "FAILED", "entity_not_found: category=" + attribute};
+    return {false, "FAILED", "entity_not_found: category=" + attribute, ErrorCode::NOT_FOUND};
   }
 
   // Representación legible para logs y feedback: "val1, val2, ..."
@@ -100,7 +111,7 @@ Result Listen::run(const std::string &argument,
   if (mode == ListenMode::SIMPLE) {
     const std::string summary = argument + "=" + entities_str;
     publishFeedback(gh, ListenState::SUCCESS, summary);
-    return {true, "SUCCESS", summary};
+    return {true, "SUCCESS", summary, ErrorCode::NONE};
   }
 
   // ── UPDATING (FULL mode only) ──────────────────────────
@@ -125,7 +136,7 @@ Result Listen::run(const std::string &argument,
 
   if (!stored) {
     publishFeedback(gh, ListenState::FAILED, "update_world_state_failed");
-    return {false, "FAILED", "update_world_state_failed"};
+    return {false, "FAILED", "update_world_state_failed", ErrorCode::UNKNOWN_ERROR};
   }
 
   // ── SUCCESS ────────────────────────────────────────────
@@ -133,7 +144,7 @@ Result Listen::run(const std::string &argument,
       "people[" + index + "]." + attribute + "=" + entities_str;
 
   publishFeedback(gh, ListenState::SUCCESS, summary);
-  return {true, "SUCCESS", summary};
+  return {true, "SUCCESS", summary, ErrorCode::NONE};
 }
 
 // =========================================================
@@ -148,6 +159,9 @@ Listen::extractEntityWithRetry(const std::string &speech,
   constexpr auto kRetryDelay = 500ms;
 
   for (int attempt = 1; attempt <= kMaxRetries; ++attempt) {
+    if (executor_tools::isGoalCancelled(gh))
+      return {};
+
     const std::vector<std::string> entities =
         planning_->extractEntity(speech, category);
 
@@ -161,7 +175,8 @@ Listen::extractEntityWithRetry(const std::string &speech,
           attempt, kMaxRetries,
           std::chrono::duration_cast<std::chrono::milliseconds>(kRetryDelay)
               .count());
-      std::this_thread::sleep_for(kRetryDelay);
+      if (!executor_tools::sleepInterruptible(kRetryDelay, gh))
+        return {};
     }
   }
 

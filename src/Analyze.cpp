@@ -1,4 +1,5 @@
 #include "executor_tools/Analyze.hpp"
+#include "executor_tools/SkillUtils.hpp"
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -24,23 +25,25 @@ AnalyzeObjects::AnalyzeObjects(const rclcpp::Node::SharedPtr &node,
 
 Result AnalyzeObjects::run(const std::string &argument,
                            const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_inactive", ErrorCode::CANCELLED};
 
   publishFeedback(gh, AnalyzeObjectsState::READY);
 
   // ── Posicionar cabeza y esperar pose real ──────────
   publishFeedback(gh, AnalyzeObjectsState::MOVING_HEAD);
   if (!moveHeadAndWait(0.0, -0.60, gh)) {
-    if (!gh->is_active()) {
-      return {false, "FAILED", "goal_inactive"};
+    if (executor_tools::isGoalCancelled(gh)) {
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     }
     publishFeedback(gh, AnalyzeObjectsState::FAILED, "head_move_failed");
-    return {false, "FAILED", "head_move_failed"};
+    return {false, "FAILED", "head_move_failed", ErrorCode::HARDWARE_ERROR};
   }
 
   publishFeedback(gh, AnalyzeObjectsState::STABILIZING);
-  std::this_thread::sleep_for(600ms);
+  if (!executor_tools::sleepInterruptible(600ms, gh)) {
+    return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+  }
   // ──────────────────────────────────────────────────
 
   nlohmann::json json_args;
@@ -136,7 +139,7 @@ bool AnalyzeObjects::moveHeadAndWait(double target_pan, double target_tilt,
   double last_pan = 0.0;
   double last_tilt = 0.0;
 
-  while (rclcpp::ok() && gh && gh->is_active()) {
+  while (executor_tools::isGoalRunning(gh)) {
     const auto pose = hardware_->GetCurrentPose("head");
     if (pose.size() >= 2) {
       saw_pose = true;
@@ -166,10 +169,12 @@ bool AnalyzeObjects::moveHeadAndWait(double target_pan, double target_tilt,
     if (std::chrono::steady_clock::now() - start >= kWaitTimeout) {
       break;
     }
-    std::this_thread::sleep_for(kPollInterval);
+    if (!executor_tools::sleepInterruptible(kPollInterval, gh)) {
+      return false;
+    }
   }
 
-  if (!gh || !gh->is_active() || !rclcpp::ok()) {
+  if (executor_tools::isGoalCancelled(gh)) {
     return false;
   }
 

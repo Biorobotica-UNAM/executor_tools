@@ -1,4 +1,5 @@
 #include "executor_tools/TestTorso.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <array>
 #include <chrono>
@@ -44,15 +45,15 @@ TestTorso::TestTorso(const rclcpp::Node::SharedPtr&    node,
 Result TestTorso::run(const std::string&                 argument,
                       const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     // ── READY ─────────────────────────────────────────────
     publishFeedback(gh, TestTorsoState::READY, argument);
 
     for (const auto& step : TORSO_SEQUENCE) {
-        if (!gh->is_active())
-            return {false, "FAILED", "goal_cancelled"};
+        if (executor_tools::isGoalCancelled(gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
         publishFeedback(gh, step.state, step.label);
 
@@ -62,15 +63,16 @@ Result TestTorso::run(const std::string&                 argument,
         if (!hardware_->MoveTorso(step.position)) {
             const std::string reason = std::string("torso_failed_") + step.label;
             publishFeedback(gh, TestTorsoState::FAILED, reason);
-            return {false, "FAILED", reason};
+            return {false, "FAILED", reason, ErrorCode::HARDWARE_ERROR};
         }
 
-        std::this_thread::sleep_for(TORSO_SETTLE);
+        if (!executor_tools::sleepInterruptible(TORSO_SETTLE, gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     }
 
     // ── SUCCESS ───────────────────────────────────────────
     publishFeedback(gh, TestTorsoState::SUCCESS, "torso_test_completed");
-    return {true, "SUCCESS", "torso_test_completed"};
+    return {true, "SUCCESS", "torso_test_completed", ErrorCode::NONE};
 }
 
 // =========================================================

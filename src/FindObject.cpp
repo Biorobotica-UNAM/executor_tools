@@ -1,5 +1,6 @@
 #include "executor_tools/FindObject.hpp"
 #include "executor_tools/Result.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -33,8 +34,8 @@ FindObject::FindObject(const rclcpp::Node::SharedPtr &node,
 
 Result FindObject::run(const std::string &argument,
                        const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active())
-    return {false, "FAILED", "goal_inactive"};
+  if (executor_tools::isGoalCancelled(gh))
+    return {false, "FAILED", "goal_inactive", ErrorCode::CANCELLED};
 
   publishFeedback(gh, FindObjectState::READY, argument);
 
@@ -43,19 +44,21 @@ Result FindObject::run(const std::string &argument,
 
   if (!parseArgument(argument, query_name, object_index)) {
     publishFeedback(gh, FindObjectState::FAILED, "invalid_argument");
-    return {false, "FAILED", "invalid_argument"};
+    return {false, "FAILED", "invalid_argument", ErrorCode::INVALID_ARGUMENT};
   }
 
   for (const auto &[pan, tilt] : scan_poses_) {
-    if (!gh->is_active())
-      return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FindObjectState::MOVING_HEAD);
     hardware_->MoveHead({pan, tilt});
-    std::this_thread::sleep_for(7000ms);
+    if (!executor_tools::sleepInterruptible(7000ms, gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FindObjectState::STABILIZING);
-    std::this_thread::sleep_for(500ms);
+    if (!executor_tools::sleepInterruptible(500ms, gh))
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     publishFeedback(gh, FindObjectState::DETECTING);
 
@@ -68,14 +71,17 @@ Result FindObject::run(const std::string &argument,
         publishFeedback(gh, FindObjectState::LOOKING_AT_TARGET);
 
         for (int i = 0; i < 5; ++i) {
+          if (executor_tools::isGoalCancelled(gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
           hardware_->LookAt(seat_point);
           std::this_thread::sleep_for(20ms);
         }
 
-        std::this_thread::sleep_for(5000ms);
+        if (!executor_tools::sleepInterruptible(5000ms, gh))
+          return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
         publishFeedback(gh, FindObjectState::SUCCESS, "empty_chair");
-        return {true, "SUCCESS", "empty_chair_found"};
+        return {true, "SUCCESS", "empty_chair_found", ErrorCode::NONE};
       }
     }
 
@@ -106,13 +112,13 @@ Result FindObject::run(const std::string &argument,
                           object_pose, object_nav);
 
         publishFeedback(gh, FindObjectState::SUCCESS, detected_name);
-        return {true, "SUCCESS", detected_name + "_found"};
+        return {true, "SUCCESS", detected_name + "_found", ErrorCode::NONE};
       }
     }
   }
 
   publishFeedback(gh, FindObjectState::FAILED, query_name);
-  return {false, "FAILED", query_name + "_not_found"};
+  return {false, "FAILED", query_name + "_not_found", ErrorCode::NOT_FOUND};
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -138,7 +144,7 @@ bool FindObject::refreshCenteredObjectPose(
     geometry_msgs::msg::PoseStamped &out_nav, std::string &out_detected_name,
     const std::shared_ptr<GoalHandle> &gh) {
   for (int attempt = 1; attempt <= 3; ++attempt) {
-    if (!gh || !gh->is_active())
+    if (executor_tools::isGoalCancelled(gh))
       return false;
 
     if (vision_->GetOwlPose(query_name, out_pose, out_nav, out_detected_name,
@@ -155,7 +161,8 @@ bool FindObject::refreshCenteredObjectPose(
                 "[FindObject] Could not refresh centered object pose for '%s' "
                 "(attempt %d)",
                 query_name.c_str(), attempt);
-    std::this_thread::sleep_for(200ms);
+    if (!executor_tools::sleepInterruptible(200ms, gh))
+      return false;
   }
 
   return false;

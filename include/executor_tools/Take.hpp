@@ -110,7 +110,9 @@ private:
         const std::string& left_obj,
         double y_coord) const;
 
-    std::string selectTip(const std::string& object_name) const;
+    std::string selectTip(
+        const std::string& object_name,
+        const std::string& arm_group) const;
 
     PoseStamped retractPose(const std::string& arm) const;
 
@@ -139,11 +141,6 @@ private:
     std::shared_ptr<Knowledge>    knowledge_;
     std::shared_ptr<HRI>          hri_;
     std::unique_ptr<VisualGraspApproach> visual_grasp_approach_;
-
-    // ── Per-run state ─────────────────────────────────────────
-    std::string              arm_group_;
-    std::vector<std::string> joint_names_;
-    std::vector<double>      waypoints_;
 
     // ── Physical constants ───────────────────────────────────────
     const double             x_low_limit  = 0.25;

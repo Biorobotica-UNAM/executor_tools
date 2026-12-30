@@ -1,4 +1,5 @@
 #include "executor_tools/TestArms.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <chrono>
 #include <thread>
@@ -27,8 +28,8 @@ TestArms::TestArms(const rclcpp::Node::SharedPtr&   node,
 Result TestArms::run(const std::string&                 argument,
                      const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     // ── READY ─────────────────────────────────────────────
     publishFeedback(gh, TestArmsState::READY, argument);
@@ -48,15 +49,16 @@ Result TestArms::run(const std::string&                 argument,
         const auto& resting = is_left ? LEFT_ARM_RESTING : RIGHT_ARM_RESTING;
 
         // 1. Subir el brazo
-        if (!gh->is_active())
-            return {false, "FAILED", "goal_cancelled"};
+        if (executor_tools::isGoalCancelled(gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
         publishFeedback(gh, raising, side);
         if (!moveArm(is_left, raised)) {
             publishFeedback(gh, TestArmsState::FAILED, side + "_arm_raise_failed");
-            return {false, "FAILED", side + "_arm_raise_failed"};
+            return {false, "FAILED", side + "_arm_raise_failed", ErrorCode::HARDWARE_ERROR};
         }
-        std::this_thread::sleep_for(ARM_SETTLE);
+        if (!executor_tools::sleepInterruptible(ARM_SETTLE, gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
         // 2. Saludar (movimiento + voz )
         publishFeedback(gh, waving, side);
@@ -69,37 +71,41 @@ Result TestArms::run(const std::string&                 argument,
         }
 
         if (!waveArm(gh, is_left)) {
+            if (executor_tools::isGoalCancelled(gh))
+                return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
             publishFeedback(gh, TestArmsState::FAILED, side + "_arm_wave_failed");
-            return {false, "FAILED", side + "_arm_wave_failed"};
+            return {false, "FAILED", side + "_arm_wave_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         // 3. Regresar a reposo
         publishFeedback(gh, lowering, side);
         if (!moveArm(is_left, resting)) {
             publishFeedback(gh, TestArmsState::FAILED, side + "_arm_lower_failed");
-            return {false, "FAILED", side + "_arm_lower_failed"};
+            return {false, "FAILED", side + "_arm_lower_failed", ErrorCode::HARDWARE_ERROR};
         }
-        std::this_thread::sleep_for(ARM_SETTLE);
+        if (!executor_tools::sleepInterruptible(ARM_SETTLE, gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     }
 
     // ── 4. Regresar ambos brazos a pose inicial ───────────
-    if (!gh->is_active())
-        return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     if (!moveArm(true, LEFT_ARM_INITIAL)) {
         publishFeedback(gh, TestArmsState::FAILED, "left_arm_initial_failed");
-        return {false, "FAILED", "left_arm_initial_failed"};
+        return {false, "FAILED", "left_arm_initial_failed", ErrorCode::HARDWARE_ERROR};
     }
 
     if (!moveArm(false, RIGHT_ARM_INITIAL)) {
         publishFeedback(gh, TestArmsState::FAILED, "right_arm_initial_failed");
-        return {false, "FAILED", "right_arm_initial_failed"};
+        return {false, "FAILED", "right_arm_initial_failed", ErrorCode::HARDWARE_ERROR};
     }
-    std::this_thread::sleep_for(ARM_SETTLE);
+    if (!executor_tools::sleepInterruptible(ARM_SETTLE, gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── SUCCESS ───────────────────────────────────────────
     publishFeedback(gh, TestArmsState::SUCCESS, "arms_test_completed");
-    return {true, "SUCCESS", "arms_test_completed"};
+    return {true, "SUCCESS", "arms_test_completed", ErrorCode::NONE};
 }
 
 // =========================================================
@@ -123,7 +129,7 @@ bool TestArms::waveArm(const std::shared_ptr<GoalHandle>& gh, bool is_left)
 
         for (int cycle = 0; cycle < WAVE_CYCLES; ++cycle) {
             for (const double sign : {1.0, -1.0}) {
-                if (!gh->is_active())
+                if (executor_tools::isGoalCancelled(gh))
                     return false;
 
                 auto pose = base;
@@ -132,17 +138,19 @@ bool TestArms::waveArm(const std::shared_ptr<GoalHandle>& gh, bool is_left)
                 if (!moveArm(is_left, pose))
                     return false;
 
-                std::this_thread::sleep_for(WAVE_PAUSE);
+                if (!executor_tools::sleepInterruptible(WAVE_PAUSE, gh))
+                    return false;
             }
         }
 
-        if (!gh->is_active())
+        if (executor_tools::isGoalCancelled(gh))
             return false;
 
         if (!moveArm(is_left, base))
             return false;
 
-        std::this_thread::sleep_for(WAVE_PAUSE);
+        if (!executor_tools::sleepInterruptible(WAVE_PAUSE, gh))
+            return false;
     }
 
     return true;

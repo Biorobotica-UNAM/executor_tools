@@ -1,4 +1,5 @@
 #include "executor_tools/FindSpace.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -75,7 +76,7 @@ bool FindSpace::precenterContainerWithOwl(
        attempt <= kMaxHeadCorrections + kMaxBaseCorrections +
                       static_cast<int>(search_steps.size()) + 1;
        ++attempt) {
-    if (!gh->is_active()) {
+    if (executor_tools::isGoalCancelled(gh)) {
       return false;
     }
 
@@ -109,10 +110,13 @@ bool FindSpace::precenterContainerWithOwl(
           publishBasePulse(step.vx, step.vy, step.wz,
                            std::chrono::milliseconds(step.pulse_ms));
         }
-        std::this_thread::sleep_for(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::duration<double>(
-                    space_target.sensor_settle_delay_sec)));
+        if (!executor_tools::sleepInterruptible(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::duration<double>(
+                        space_target.sensor_settle_delay_sec)),
+                gh)) {
+          return false;
+        }
         continue;
       }
 
@@ -180,10 +184,13 @@ bool FindSpace::precenterContainerWithOwl(
         commanded_pan = 0.0;
         commanded_tilt = space_target.head_pitch;
         hardware_->MoveHead({commanded_pan, commanded_tilt});
-        std::this_thread::sleep_for(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::duration<double>(
-                    space_target.sensor_settle_delay_sec)));
+        if (!executor_tools::sleepInterruptible(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::duration<double>(
+                        space_target.sensor_settle_delay_sec)),
+                gh)) {
+          return false;
+        }
         continue;
       }
 
@@ -248,9 +255,12 @@ bool FindSpace::precenterContainerWithOwl(
                     "[FindSpace] fallo al mover cabeza para centrar contenedor; "
                     "se intentara continuar con geometria/base si aplica");
       }
-      std::this_thread::sleep_for(
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::duration<double>(space_target.sensor_settle_delay_sec)));
+      if (!executor_tools::sleepInterruptible(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::duration<double>(space_target.sensor_settle_delay_sec)),
+              gh)) {
+        return false;
+      }
       continue;
     }
 
@@ -275,10 +285,13 @@ bool FindSpace::precenterContainerWithOwl(
         commanded_pan = 0.0;
         commanded_tilt = space_target.head_pitch;
         hardware_->MoveHead({commanded_pan, commanded_tilt});
-        std::this_thread::sleep_for(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::duration<double>(
-                    space_target.sensor_settle_delay_sec)));
+        if (!executor_tools::sleepInterruptible(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::duration<double>(
+                        space_target.sensor_settle_delay_sec)),
+                gh)) {
+          return false;
+        }
         continue;
       }
     }
@@ -321,9 +334,12 @@ bool FindSpace::precenterContainerWithOwl(
       commanded_pan = 0.0;
       commanded_tilt = space_target.head_pitch;
       hardware_->MoveHead({commanded_pan, commanded_tilt});
-      std::this_thread::sleep_for(
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::duration<double>(space_target.sensor_settle_delay_sec)));
+      if (!executor_tools::sleepInterruptible(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::duration<double>(space_target.sensor_settle_delay_sec)),
+              gh)) {
+        return false;
+      }
       continue;
     }
 

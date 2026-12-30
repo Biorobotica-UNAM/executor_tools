@@ -1,4 +1,5 @@
 #include "executor_tools/Take.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 // ─────────────────────────────────────────────────────────────
 //  Constructor
@@ -34,8 +35,8 @@ Result Take::run(
     const std::string&                 argument,
     const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_inactive", ErrorCode::CANCELLED};
 
     // ── READY ─────────────────────────────────────────────────
     publishFeedback(gh, TakeState::READY, argument);
@@ -46,11 +47,14 @@ Result Take::run(
     std::string category_name;
     std::string object_index;
     std::string hand;
+    std::string arm_group;
+    std::vector<std::string> joint_names;
+    std::vector<double> waypoints;
 
     if (!parseArgument(argument, category_name, object_index))
     {
         publishFeedback(gh, TakeState::FAILED, "invalid_argument");
-        return {false, "FAILED", "invalid_argument"};
+        return {false, "FAILED", "invalid_argument", ErrorCode::INVALID_ARGUMENT};
     }
 
     json target_data = knowledge_->get_world_state(
@@ -59,7 +63,7 @@ Result Take::run(
     if (target_data.empty())
     {
         publishFeedback(gh, TakeState::FAILED, "invalid_manipulation_data");
-        return {false, "FAILED", "invalid_manipulation_data"};
+        return {false, "FAILED", "invalid_manipulation_data", ErrorCode::NOT_FOUND};
     }
 
     // Fetch object name for grasp-type selection
@@ -90,7 +94,7 @@ Result Take::run(
     if (left_object.empty() || right_object.empty())
     {
         publishFeedback(gh, TakeState::FAILED, "invalid_vacancy_data");
-        return {false, "FAILED", "invalid_vacancy_data"};
+        return {false, "FAILED", "invalid_vacancy_data", ErrorCode::ARM_UNAVAILABLE};
     }
 
     const std::string target_id = category_name + "_" + object_index;
@@ -99,39 +103,39 @@ Result Take::run(
 
     if (left_val == target_id || right_val == target_id)
     {
-        arm_group_ = (left_val == target_id) ? "left_arm_group" : "right_arm_group";
+        arm_group = (left_val == target_id) ? "left_arm_group" : "right_arm_group";
 
         publishFeedback(gh, TakeState::VERIFYING_VACANCY, "already_holding_object");
 
         // ── PLANNING_RETRACT (early path) ─────────────────────
         publishFeedback(gh, TakeState::PLANNING_RETRACT);
 
-        const auto home = retractPose(arm_group_);
+        const auto home = retractPose(arm_group);
 
         if (!hri_->Say("Already holding, retracting"))
             publishFeedback(gh, TakeState::PLANNING_RETRACT, "say_failed");
 
         std::string msg;
         bool ok = manipulation_->PlanTrajectory(
-                        home, arm_group_, selectTip(object_name),
-                        joint_names_, waypoints_, msg);
+                        home, arm_group, selectTip(object_name, arm_group),
+                        joint_names, waypoints, msg);
 
         if (!ok)
-            return {false, "FAILED", msg};
+            return {false, "FAILED", msg, ErrorCode::PLANNING_FAILED};
 
         // ── EXECUTING_RETRACT (early path) ────────────────────
         publishFeedback(gh, TakeState::EXECUTING_RETRACT);
 
         ok = manipulation_->FollowTrajectory(
-                    arm_group_, joint_names_, waypoints_, msg);
+                    arm_group, joint_names, waypoints, msg);
         if (!ok)
-            return {false, "FAILED", msg};
+            return {false, "FAILED", msg, ErrorCode::HARDWARE_ERROR};
 
         // ── PREPARING_TRANSPORT (early path) ──────────────────
         publishFeedback(gh, TakeState::PREPARING_TRANSPORT);
 
         bool torso_ok = hardware_->MoveTorso(0.3);
-        bool arm_ok   = (arm_group_ == "left_arm_group")
+        bool arm_ok   = (arm_group == "left_arm_group")
             ? hardware_->MoveLeftArm({
                 TRANSPORT_POSE[0], TRANSPORT_POSE[1], TRANSPORT_POSE[2],
                 TRANSPORT_POSE[3], TRANSPORT_POSE[4], TRANSPORT_POSE[5]})
@@ -140,14 +144,14 @@ Result Take::run(
                 TRANSPORT_POSE[3], TRANSPORT_POSE[4], TRANSPORT_POSE[5]});
 
         if (!arm_ok || !torso_ok)
-            return {false, "FAILED", "transport_pose_failed"};
+            return {false, "FAILED", "transport_pose_failed", ErrorCode::HARDWARE_ERROR};
 
-        if (!gh->is_active())
-            return {false, "FAILED", "goal_cancelled"};
+        if (executor_tools::isGoalCancelled(gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
         // ── SUCCESS (early path) ──────────────────────────────
-        publishFeedback(gh, TakeState::SUCCESS, arm_group_);
-        return {true, "SUCCESS", arm_group_ + "_already_holding"};
+        publishFeedback(gh, TakeState::SUCCESS, arm_group);
+        return {true, "SUCCESS", arm_group + "_already_holding", ErrorCode::NONE};
     }
 
     // ── PREPARING_EXTEND ──────────────────────────────────────
@@ -166,13 +170,13 @@ Result Take::run(
 
 	if (category_name == "groceries")
     {
-        if (!selectArm(arm_group_, hand,
+        if (!selectArm(arm_group, hand,
                        right_object.get<std::string>(),
                        left_object.get<std::string>(),
                        y_coord))
         {
             publishFeedback(gh, TakeState::FAILED, "arm_not_available");
-            return {false, "FAILED", "arm_not_available"};
+            return {false, "FAILED", "arm_not_available", ErrorCode::ARM_UNAVAILABLE};
         }
 
         publishFeedback(gh, TakeState::REPORTING_OCCUPANCY);
@@ -184,11 +188,11 @@ Result Take::run(
         if (!report_ok)
         {
             publishFeedback(gh, TakeState::FAILED, "report_object_failed");
-            return {false, "FAILED", "report_object_failed"};
+            return {false, "FAILED", "report_object_failed", ErrorCode::SERVICE_UNAVAILABLE};
         }
 
-        publishFeedback(gh, TakeState::SUCCESS, arm_group_);
-        return {true, "SUCCESS", arm_group_ + "_take_completed"};
+        publishFeedback(gh, TakeState::SUCCESS, arm_group);
+        return {true, "SUCCESS", arm_group + "_take_completed", ErrorCode::NONE};
     }
 
     if (category_name == "basket")
@@ -213,24 +217,24 @@ Result Take::run(
         if (!right_arm_ok || !left_arm_ok)
         {
             publishFeedback(gh, TakeState::FAILED, "basket_arm_pose_failed");
-            return {false, "FAILED", "basket_arm_pose_failed"};
+            return {false, "FAILED", "basket_arm_pose_failed", ErrorCode::HARDWARE_ERROR};
         }
 
-        if (!gh->is_active())
-            return {false, "FAILED", "goal_cancelled"};
+        if (executor_tools::isGoalCancelled(gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
         // Lower the torso to grip/lift the basket
         if (!hardware_->MoveTorso(BASKET_TORSO_HEIGHT_DOWN))
         {
             publishFeedback(gh, TakeState::FAILED, "basket_torso_failed");
-            return {false, "FAILED", "basket_torso_failed"};
+            return {false, "FAILED", "basket_torso_failed", ErrorCode::HARDWARE_ERROR};
         }
 
         // Lateral approach
         MoveBase(SIDE_DISTANCE, 0.0, 0.15, 0.0);
 
-        publishFeedback(gh, TakeState::SUCCESS, arm_group_);
-        return {true, "SUCCESS", arm_group_ + "_take_completed"};
+        publishFeedback(gh, TakeState::SUCCESS, arm_group);
+        return {true, "SUCCESS", arm_group + "_take_completed", ErrorCode::NONE};
     }
 
     if (x_coord > x_high_limit || x_coord < x_low_limit) {
@@ -238,7 +242,7 @@ Result Take::run(
             "[take] Pose X out of range: x=%.3f (limits=[%.3f, %.3f]), y=%.3f",
             x_coord, x_low_limit, x_high_limit, y_coord);
         publishFeedback(gh, TakeState::FAILED, "pose_out_of_range");
-        return {false, "FAILED", "pose_out_of_range"};
+        return {false, "FAILED", "pose_out_of_range", ErrorCode::POSE_OUT_OF_RANGE};
     }
 
     const bool y_in_left_range  = (y_coord >= y_low_limit && y_coord <= y_high_limit);
@@ -253,30 +257,30 @@ Result Take::run(
             abs_y_coord, y_coord, y_low_limit, y_high_limit,
             enable_left_arm_, enable_right_arm_, x_coord);
         publishFeedback(gh, TakeState::FAILED, "pose_out_of_range");
-        return {false, "FAILED", "pose_out_of_range"};
+        return {false, "FAILED", "pose_out_of_range", ErrorCode::POSE_OUT_OF_RANGE};
     }
 
-    if (!selectArm(arm_group_, hand,
+    if (!selectArm(arm_group, hand,
                    right_object.get<std::string>(),
                    left_object.get<std::string>(),
                    y_coord))
     {
         publishFeedback(gh, TakeState::FAILED, "arm_not_available");
-        return {false, "FAILED", "arm_not_available"};
+        return {false, "FAILED", "arm_not_available", ErrorCode::ARM_UNAVAILABLE};
     }
 
-    // selectTip is now valid — arm_group_ is set
-    const std::string tip = selectTip(object_name);
+    // selectTip is now valid — arm_group is set
+    const std::string tip = selectTip(object_name, arm_group);
 
     RCLCPP_INFO(node_->get_logger(),
         "Selected arm: %s | tip: %s | target Y = %.3f",
-        arm_group_.c_str(), tip.c_str(), y_coord);
+        arm_group.c_str(), tip.c_str(), y_coord);
 
     if (!hri_->Say("Preparing take"))
         publishFeedback(gh, TakeState::PREPARING_EXTEND, "say_failed");
 
     bool prepare_torso_ok = hardware_->MoveTorso(0.3);
-    bool prepare_arm_ok   = (arm_group_ == "left_arm_group")
+    bool prepare_arm_ok   = (arm_group == "left_arm_group")
         ? hardware_->MoveLeftArm({
             PREPARE_POSE[0], PREPARE_POSE[1], PREPARE_POSE[2],
             PREPARE_POSE[3], PREPARE_POSE[4], PREPARE_POSE[5]})
@@ -287,20 +291,20 @@ Result Take::run(
     if (!prepare_arm_ok || !prepare_torso_ok)
     {
         publishFeedback(gh, TakeState::FAILED, "invalid_preparation_pose");
-        return {false, "FAILED", "invalid_preparation_pose"};
+        return {false, "FAILED", "invalid_preparation_pose", ErrorCode::HARDWARE_ERROR};
     }
 
     // ── OPENNING_GRIPPER ──────────────────────────────────────
     publishFeedback(gh, TakeState::OPENNING_GRIPPER);
 
-    bool gripper_ok = (arm_group_ == "left_arm_group")
+    bool gripper_ok = (arm_group == "left_arm_group")
         ? hardware_->MoveLeftGripper("open")
         : hardware_->MoveRightGripper("open");
 
     if (!gripper_ok)
     {
         publishFeedback(gh, TakeState::OPENNING_GRIPPER, "gripper_open_failed");
-        return {false, "FAILED", "gripper_open_failed"};
+        return {false, "FAILED", "gripper_open_failed", ErrorCode::HARDWARE_ERROR};
     }
 
     // ── PLANNING_EXTEND ───────────────────────────────────────
@@ -312,7 +316,7 @@ Result Take::run(
     if (!pose_opt)
     {
         publishFeedback(gh, TakeState::FAILED, "invalid_manipulation_pose");
-        return {false, "FAILED", "invalid_manipulation_pose"};
+        return {false, "FAILED", "invalid_manipulation_pose", ErrorCode::INVALID_ARGUMENT};
     }
 
     auto object_exclusion_pose = pose_opt.value();
@@ -338,62 +342,61 @@ Result Take::run(
     auto grasp_plan = visual_grasp_approach_->planPregrasp(
         object_name,
         object_exclusion_pose,
-        arm_group_,
+        arm_group,
         tip);
 
     if (!grasp_plan.success)
-        return {false, "FAILED", grasp_plan.message};
+        return {false, "FAILED", grasp_plan.message, ErrorCode::PLANNING_FAILED};
 
     target_pose = grasp_plan.grasp_pose;
-    joint_names_ = grasp_plan.joint_names;
-    waypoints_ = grasp_plan.waypoints;
+    joint_names = grasp_plan.joint_names;
+    waypoints = grasp_plan.waypoints;
     const auto approach_joint_names = grasp_plan.joint_names;
     const auto approach_waypoints = grasp_plan.waypoints;
 
-    if (!gh->is_active())
-        return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── EXECUTING_EXTEND ──────────────────────────────────────
     publishFeedback(gh, TakeState::EXECUTING_EXTEND);
 
     bool ok = visual_grasp_approach_->executePregrasp(
-                arm_group_, grasp_plan);
+                arm_group, grasp_plan);
 
     if (!ok)
-        return {false, "FAILED", grasp_plan.message};
+        return {false, "FAILED", grasp_plan.message, ErrorCode::HARDWARE_ERROR};
 
-    if (!gh->is_active())
-        return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── MOVING_FORWARD ───────────────────────────────────────
     publishFeedback(gh, TakeState::MOVING_FORWARD);
 
     ok = visual_grasp_approach_->executeFinalApproach(
-            arm_group_,
+            arm_group,
             tip,
             grasp_plan,
-            [gh]() { return gh && gh->is_active(); });
+            [gh]() { return executor_tools::isGoalRunning(gh); });
 
     if (!ok)
-        return {false, "FAILED", grasp_plan.message};
+        return {false, "FAILED", grasp_plan.message,
+                executor_tools::isGoalCancelled(gh) ? ErrorCode::CANCELLED : ErrorCode::HARDWARE_ERROR};
 
     // ── CLOSING_GRIPPER ───────────────────────────────────────
     publishFeedback(gh, TakeState::CLOSING_GRIPPER);
 
-    gripper_ok = (arm_group_ == "left_arm_group")
+    gripper_ok = (arm_group == "left_arm_group")
         ? hardware_->MoveLeftGripper("close")
         : hardware_->MoveRightGripper("close");
-
-	sleep(2.0);
 
     if (!gripper_ok)
     {
         publishFeedback(gh, TakeState::FAILED, "gripper_close_failed");
-        return {false, "FAILED", "gripper_close_failed"};
+        return {false, "FAILED", "gripper_close_failed", ErrorCode::HARDWARE_ERROR};
     }
 
-    if (!gh->is_active())
-        return {false, "FAILED", "goal_cancelled"};
+    if (!executor_tools::sleepInterruptible(std::chrono::milliseconds(2000), gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     
 
     // ── REPORTING_OCCUPANCY ───────────────────────────────────
@@ -406,7 +409,7 @@ Result Take::run(
     if (!report_ok)
     {
         publishFeedback(gh, TakeState::FAILED, "report_object_failed");
-        return {false, "FAILED", "report_object_failed"};
+        return {false, "FAILED", "report_object_failed", ErrorCode::SERVICE_UNAVAILABLE};
     }
 
 	// ── MOVING_BACKWARD ──────────────────────────────────────────
@@ -414,30 +417,31 @@ Result Take::run(
 
     if (!visual_grasp_approach_->retreatFinalApproach(
             grasp_plan,
-            [gh]() { return gh && gh->is_active(); }))
+            [gh]() { return executor_tools::isGoalRunning(gh); }))
     {
-        return {false, "FAILED", grasp_plan.message};
+        return {false, "FAILED", grasp_plan.message,
+                executor_tools::isGoalCancelled(gh) ? ErrorCode::CANCELLED : ErrorCode::HARDWARE_ERROR};
     }
 
     // ── PLANNING_RETRACT ──────────────────────────────────────
     publishFeedback(gh, TakeState::PLANNING_RETRACT);
 
-    const auto home = retractPose(arm_group_);
+    const auto home = retractPose(arm_group);
 
     if (!hri_->Say("Planning retract"))
         publishFeedback(gh, TakeState::PLANNING_RETRACT, "say_failed");
 
     std::vector<double> reverse_waypoints;
     ok = visual_grasp_approach_->buildReverseTrajectory(
-            arm_group_,
+            arm_group,
             approach_joint_names,
             approach_waypoints,
             reverse_waypoints);
 
     if (ok)
     {
-        joint_names_ = approach_joint_names;
-        waypoints_ = reverse_waypoints;
+        joint_names = approach_joint_names;
+        waypoints = reverse_waypoints;
         msg = "Using reversed approach trajectory for retract";
         RCLCPP_INFO(node_->get_logger(), "%s", msg.c_str());
     }
@@ -459,8 +463,8 @@ Result Take::run(
             0.40);
 
         ok = manipulation_->PlanTrajectory(
-                    home, arm_group_, tip,
-                    joint_names_, waypoints_, msg,
+                    home, arm_group, tip,
+                    joint_names, waypoints, msg,
                     true, retract_exclusion_pose, 0.26, 0.40);
 
         if (!ok)
@@ -472,32 +476,32 @@ Result Take::run(
                 0.50);
 
             ok = manipulation_->PlanTrajectory(
-                        home, arm_group_, tip,
-                        joint_names_, waypoints_, msg,
+                        home, arm_group, tip,
+                        joint_names, waypoints, msg,
                         true, retract_exclusion_pose, 0.34, 0.50);
         }
     }
 
     if (!ok)
-        return {false, "FAILED", msg};
+        return {false, "FAILED", msg, ErrorCode::PLANNING_FAILED};
 
-    if (!gh->is_active())
-        return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── EXECUTING_RETRACT ─────────────────────────────────────
     publishFeedback(gh, TakeState::EXECUTING_RETRACT);
 
     ok = manipulation_->FollowTrajectory(
-                arm_group_, joint_names_, waypoints_, msg);
+                arm_group, joint_names, waypoints, msg);
 
     if (!ok)
-        return {false, "FAILED", msg};
+        return {false, "FAILED", msg, ErrorCode::HARDWARE_ERROR};
 
     // ── PREPARING_TRANSPORT ───────────────────────────────────
     publishFeedback(gh, TakeState::PREPARING_TRANSPORT);
 
     bool torso_ok = hardware_->MoveTorso(0.3);
-    bool arm_ok   = (arm_group_ == "left_arm_group")
+    bool arm_ok   = (arm_group == "left_arm_group")
         ? hardware_->MoveLeftArm({
             TRANSPORT_POSE[0], TRANSPORT_POSE[1], TRANSPORT_POSE[2],
             TRANSPORT_POSE[3], TRANSPORT_POSE[4], TRANSPORT_POSE[5]})
@@ -506,14 +510,14 @@ Result Take::run(
             TRANSPORT_POSE[3], TRANSPORT_POSE[4], TRANSPORT_POSE[5]});
 
     if (!torso_ok || !arm_ok)
-        return {false, "FAILED", "transport_pose_failed"};
+        return {false, "FAILED", "transport_pose_failed", ErrorCode::HARDWARE_ERROR};
 
-    if (!gh->is_active())
-        return {false, "FAILED", "goal_cancelled"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
     // ── SUCCESS ───────────────────────────────────────────────
-    publishFeedback(gh, TakeState::SUCCESS, arm_group_);
-    return {true, "SUCCESS", arm_group_ + "_take_completed"};
+    publishFeedback(gh, TakeState::SUCCESS, arm_group);
+    return {true, "SUCCESS", arm_group + "_take_completed", ErrorCode::NONE};
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -599,11 +603,13 @@ bool Take::selectArm(
 // ─────────────────────────────────────────────────────────────
 //  selectTip
 // ─────────────────────────────────────────────────────────────
-std::string Take::selectTip(const std::string& object_name) const
+std::string Take::selectTip(
+    const std::string& object_name,
+    const std::string& arm_group) const
 {
     const bool is_pinch = PINCH_OBJECTS.count(object_name) > 0;
 
-    if (arm_group_ == "left_arm_group")
+    if (arm_group == "left_arm_group")
         return is_pinch ? "left_pinch_object_link" : "left_grab_object_link";
     else
         return is_pinch ? "right_pinch_object_link" : "right_grab_object_link";

@@ -1,4 +1,5 @@
 #include "executor_tools/TestHead.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <array>
 #include <chrono>
@@ -62,15 +63,15 @@ TestHead::TestHead(const rclcpp::Node::SharedPtr&    node,
 Result TestHead::run(const std::string&                 argument,
                      const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     // ── READY ─────────────────────────────────────────────
     publishFeedback(gh, TestHeadState::READY, argument);
 
     for (const auto& step : HEAD_SEQUENCE) {
-        if (!gh->is_active())
-            return {false, "FAILED", "goal_cancelled"};
+        if (executor_tools::isGoalCancelled(gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
 
         // Feedback al supervisor
         publishFeedback(gh, step.state, step.label);
@@ -81,12 +82,13 @@ Result TestHead::run(const std::string&                 argument,
         // Movimiento de Dynamixels
         hardware_->MoveHead({step.pan, step.tilt});
 
-        std::this_thread::sleep_for(HEAD_SETTLE);
+        if (!executor_tools::sleepInterruptible(HEAD_SETTLE, gh))
+            return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
     }
 
     // ── SUCCESS ───────────────────────────────────────────
     publishFeedback(gh, TestHeadState::SUCCESS, "head_test_completed");
-    return {true, "SUCCESS", "head_test_completed"};
+    return {true, "SUCCESS", "head_test_completed", ErrorCode::NONE};
 }
 
 // =========================================================

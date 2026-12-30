@@ -1,4 +1,5 @@
 #include "executor_tools/Give.hpp"
+#include "executor_tools/SkillUtils.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -59,8 +60,8 @@ Give::Give(const rclcpp::Node::SharedPtr& node,
 Result Give::run(const std::string& object_name,
                  const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     std::string item = object_name.empty() ? "item" : object_name;
 
@@ -74,7 +75,7 @@ Result Give::run(const std::string& object_name,
 
     if (hand != "right_hand" && hand != "left_hand") {
         publishFeedback(gh, GiveState::FAILED, "not_object");
-        return {false, "FAILED", "not_object"};
+        return {false, "FAILED", "not_object", ErrorCode::ARM_UNAVAILABLE};
     } 
 
     // 2. Extender el brazo inmediatamente 
@@ -91,7 +92,7 @@ Result Give::run(const std::string& object_name,
 
     if (!arm_ok) {
         publishFeedback(gh, GiveState::FAILED, "arm_failed_extension");
-        return {false, "FAILED", "arm_extension_failed"};
+        return {false, "FAILED", "arm_extension_failed", ErrorCode::HARDWARE_ERROR};
     }
 
     // 3. Decir frase usando el nombre del objeto recibido
@@ -106,7 +107,7 @@ Result Give::run(const std::string& object_name,
 
     if (!gripper_ok) {
         publishFeedback(gh, GiveState::FAILED, "gripper_open_failed");
-        return {false, "FAILED", "gripper_open_failed"};
+        return {false, "FAILED", "gripper_open_failed", ErrorCode::HARDWARE_ERROR};
     }
 
     // 5. Actualizar la disponibilidad de la mano en el estado del mundo 
@@ -117,12 +118,14 @@ Result Give::run(const std::string& object_name,
 
     if (!report_ok) {
         publishFeedback(gh, GiveState::FAILED, "report_object_failed");
-        return {false, "FAILED", "report_object_failed"};
+        return {false, "FAILED", "report_object_failed", ErrorCode::SERVICE_UNAVAILABLE};
     }
 
     // 6. Esperar 2 segundos mientras la persona retira el objeto
     publishFeedback(gh, GiveState::WAITING, "Waiting 2 seconds");
-    std::this_thread::sleep_for(2s);
+    if (!executor_tools::sleepInterruptible(2s, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
 
     // 7. Cerrar la mano
     publishFeedback(gh, GiveState::MOVING_GRIPPER, "Closing gripper");
@@ -131,12 +134,14 @@ Result Give::run(const std::string& object_name,
 
     if (!gripper_ok) {
         publishFeedback(gh, GiveState::FAILED, "gripper_close_failed");
-        return {false, "FAILED", "gripper_close_failed"};
+        return {false, "FAILED", "gripper_close_failed", ErrorCode::HARDWARE_ERROR};
     }
 
     // 8. Regresar el brazo a la posición de reposo
     publishFeedback(gh, GiveState::MOVING_ARM, "Resetting arm to resting position");
-    std::this_thread::sleep_for(500ms);
+    if (!executor_tools::sleepInterruptible(500ms, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
 
     bool reset_ok = (hand == "left_hand") ? hardware_->MoveLeftArm(
                                             {ARM_RESTING[0], ARM_RESTING[1], ARM_RESTING[2],
@@ -147,10 +152,10 @@ Result Give::run(const std::string& object_name,
 
     if (reset_ok) {
         publishFeedback(gh, GiveState::SUCCESS, "give_completed_for_" + item);
-        return {true, "SUCCESS", item + "_delivered_successfully"};
+        return {true, "SUCCESS", item + "_delivered_successfully", ErrorCode::NONE};
     } else {
         publishFeedback(gh, GiveState::FAILED, "arm_failed_reset");
-        return {false, "FAILED", "arm_reset_failed_after_give"};
+        return {false, "FAILED", "arm_reset_failed_after_give", ErrorCode::HARDWARE_ERROR};
     }
 }
 

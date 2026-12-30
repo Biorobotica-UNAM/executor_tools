@@ -26,13 +26,9 @@ class SaveLoc {
 public:
   using ExecuteTask = executor_interfaces::action::ExecuteTask;
   using GoalHandle = rclcpp_action::ServerGoalHandle<ExecuteTask>;
-  using PoseBuffer =
-      std::shared_ptr<std::optional<geometry_msgs::msg::PoseStamped>>;
-
   SaveLoc(const rclcpp::Node::SharedPtr &node,
           const std::shared_ptr<Navigation> &navigation,
-          const std::shared_ptr<Hardware> &hardware,
-          const PoseBuffer &customer_pose_map = nullptr);
+          const std::shared_ptr<Hardware> &hardware);
 
   Result run(const std::string &location_name,
              const std::shared_ptr<GoalHandle> &gh);
@@ -54,7 +50,6 @@ private:
   rclcpp::Node::SharedPtr node_;
   std::shared_ptr<Navigation> navigation_;
   std::shared_ptr<Hardware> hardware_;
-  PoseBuffer customer_pose_map_;
 
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

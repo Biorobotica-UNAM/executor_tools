@@ -1,4 +1,5 @@
 #include "executor_tools/AnalyzePerson.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -138,8 +139,8 @@ AnalyzePerson::AnalyzePerson(const rclcpp::Node::SharedPtr &node,
 
 Result AnalyzePerson::run(const std::string &argument,
                           const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active()) {
-    return {false, "FAILED", "goal_inactive or null"};
+  if (executor_tools::isGoalCancelled(gh)) {
+    return {false, "FAILED", "goal_inactive or null", ErrorCode::CANCELLED};
   }
 
   publishFeedback(gh, AnalyzePersonState::READY);
@@ -174,10 +175,14 @@ Result AnalyzePerson::run(const std::string &argument,
   if (action == "color" || action == "attribute") {
     publishFeedback(gh, AnalyzePersonState::MOVING_HEAD, "center_down");
     hardware_->MoveHead({0.0, -0.60});
-    std::this_thread::sleep_for(1500ms);
+    if (!executor_tools::sleepInterruptible(1500ms, gh)) {
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
 
     publishFeedback(gh, AnalyzePersonState::STABILIZING, "center_down");
-    std::this_thread::sleep_for(500ms);
+    if (!executor_tools::sleepInterruptible(500ms, gh)) {
+      return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+    }
 
     publishFeedback(gh, AnalyzePersonState::CALLING_SERVICE, action);
     const std::string color =
@@ -194,18 +199,25 @@ Result AnalyzePerson::run(const std::string &argument,
     const auto candidates = gestureCandidates(gesture_type);
 
     for (const auto &pose : gestureScanPoses()) {
-      if (!gh->is_active()) {
-        return {false, "FAILED", "goal_cancelled"};
+      if (executor_tools::isGoalCancelled(gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
       }
 
       publishFeedback(gh, AnalyzePersonState::MOVING_HEAD, pose.label);
       hardware_->MoveHead({pose.pan, pose.tilt});
-      std::this_thread::sleep_for(pose.settle);
+      if (!executor_tools::sleepInterruptible(pose.settle, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+      }
 
       publishFeedback(gh, AnalyzePersonState::STABILIZING, pose.label);
-      std::this_thread::sleep_for(400ms);
+      if (!executor_tools::sleepInterruptible(400ms, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+      }
 
       for (const auto &candidate : candidates) {
+        if (executor_tools::isGoalCancelled(gh)) {
+          return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+        }
         publishFeedback(gh, AnalyzePersonState::CALLING_SERVICE,
                         action + ":" + candidate + ":" + pose.label);
         execution_success = runGesture(candidate, arm_side, result_msg,
@@ -236,18 +248,25 @@ Result AnalyzePerson::run(const std::string &argument,
     const auto candidates = gestureCandidates(gesture_type);
 
     for (const auto &pose : gestureScanPoses()) {
-      if (!gh->is_active()) {
-        return {false, "FAILED", "goal_cancelled"};
+      if (executor_tools::isGoalCancelled(gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
       }
 
       publishFeedback(gh, AnalyzePersonState::MOVING_HEAD, pose.label);
       hardware_->MoveHead({pose.pan, pose.tilt});
-      std::this_thread::sleep_for(pose.settle);
+      if (!executor_tools::sleepInterruptible(pose.settle, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+      }
 
       publishFeedback(gh, AnalyzePersonState::STABILIZING, pose.label);
-      std::this_thread::sleep_for(400ms);
+      if (!executor_tools::sleepInterruptible(400ms, gh)) {
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+      }
 
       for (const auto &candidate : candidates) {
+        if (executor_tools::isGoalCancelled(gh)) {
+          return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+        }
         publishFeedback(gh, AnalyzePersonState::CALLING_SERVICE,
                         action + ":" + candidate + ":" + pose.label);
         execution_success =

@@ -1,4 +1,5 @@
 #include "executor_tools/Follow.hpp"
+#include "executor_tools/SkillUtils.hpp"
 #include <chrono>
 
 using namespace std::chrono_literals;
@@ -19,13 +20,13 @@ Follow::Follow(const rclcpp::Node::SharedPtr& node)
 Result Follow::run(const std::string& argument,
                    const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     // Valida que el argumento sea correcto
     if (argument != "enable" && argument != "disable") {
         RCLCPP_WARN(node_->get_logger(), "Follow: Unknown argument '%s'", argument.c_str());
-        return {false, "FAILED", "unknown_argument: " + argument};
+        return {false, "FAILED", "unknown_argument: " + argument, ErrorCode::INVALID_ARGUMENT};
     }
 
     // ── READY ─────────────────────────────────────────────
@@ -35,7 +36,7 @@ Result Follow::run(const std::string& argument,
     if (!client_->wait_for_service(2s)) {
         RCLCPP_ERROR(node_->get_logger(), "Follow: Tracking service unavailable.");
         publishFeedback(gh, FollowState::FAILED, "service_unavailable");
-        return {false, "FAILED", "tracking_service_unavailable"};
+        return {false, "FAILED", "tracking_service_unavailable", ErrorCode::SERVICE_UNAVAILABLE};
     }
 
     // ── PENDING_SERVICE ───────────────────────────────────
@@ -60,10 +61,10 @@ Result Follow::run(const std::string& argument,
     if (service_success) {
         std::string status_msg = (argument == "enable") ? "tracking_activated" : "tracking_deactivated";
         publishFeedback(gh, FollowState::SUCCESS, status_msg);
-        return {true, "SUCCESS", status_msg};
+        return {true, "SUCCESS", status_msg, ErrorCode::NONE};
     } else {
         publishFeedback(gh, FollowState::FAILED, "service_rejected_request");
-        return {false, "FAILED", "tracking_toggle_failed"};
+        return {false, "FAILED", "tracking_toggle_failed", ErrorCode::SERVICE_UNAVAILABLE};
     }
 }
 

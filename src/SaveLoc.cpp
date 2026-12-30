@@ -1,4 +1,5 @@
 #include "executor_tools/SaveLoc.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -24,12 +25,10 @@ constexpr auto   kTfTimeout          = 200ms;
 
 SaveLoc::SaveLoc(const rclcpp::Node::SharedPtr &node,
                  const std::shared_ptr<Navigation> &navigation,
-                 const std::shared_ptr<Hardware> &hardware,
-                 const PoseBuffer &customer_pose_map)
+                 const std::shared_ptr<Hardware> &hardware)
     : node_(node),
       navigation_(navigation),
-      hardware_(hardware),
-      customer_pose_map_(customer_pose_map) 
+      hardware_(hardware)
 {
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
@@ -37,8 +36,8 @@ SaveLoc::SaveLoc(const rclcpp::Node::SharedPtr &node,
 
 Result SaveLoc::run(const std::string &location_name,
                     const std::shared_ptr<GoalHandle> &gh) {
-  if (!gh || !gh->is_active()) {
-    return {false, "FAILED", "goal_handle_inactive"};
+  if (executor_tools::isGoalCancelled(gh)) {
+    return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
   }
 
   const std::string name = trim(location_name);
@@ -46,7 +45,7 @@ Result SaveLoc::run(const std::string &location_name,
 
   if (name.empty()) {
     publishFeedback(gh, SaveLocState::FAILED, "empty_location_name");
-    return {false, "FAILED", "not_saved:empty_location_name"};
+    return {false, "FAILED", "not_saved:empty_location_name", ErrorCode::INVALID_ARGUMENT};
   }
 
   publishFeedback(gh, SaveLocState::SAVING, name);
@@ -84,17 +83,17 @@ Result SaveLoc::run(const std::string &location_name,
           name.c_str(),
           ex.what());
       publishFeedback(gh, SaveLocState::FAILED, "tf_lookup_failed");
-      return {false, "FAILED", "not_saved:tf_lookup_failed"};
+      return {false, "FAILED", "not_saved:tf_lookup_failed", ErrorCode::TF_ERROR};
     }
 
     const bool saved = navigation_->SavePoseLocation(name, robot_pose);
     if (saved) {
       publishFeedback(gh, SaveLocState::SUCCESS, name);
-      return {true, "SUCCESS", "saved:" + name};
+      return {true, "SUCCESS", "saved:" + name, ErrorCode::NONE};
     }
 
     publishFeedback(gh, SaveLocState::FAILED, "pose_save_failed");
-    return {false, "FAILED", "not_saved:" + name};
+    return {false, "FAILED", "not_saved:" + name, ErrorCode::NAVIGATION_FAILED};
   }
   
   // ── CASO B: CASO ESPECIAL KITCHEN_BAR (+90° a la Izquierda) ──────
@@ -131,14 +130,14 @@ Result SaveLoc::run(const std::string &location_name,
     } catch (const tf2::TransformException &ex) {
       RCLCPP_ERROR(node_->get_logger(), "[saveloc] Failed to get robot pose for kitchen_bar: %s", ex.what());
       publishFeedback(gh, SaveLocState::FAILED, "tf_lookup_failed");
-      return {false, "FAILED", "not_saved:tf_lookup_failed"};
+      return {false, "FAILED", "not_saved:tf_lookup_failed", ErrorCode::TF_ERROR};
     }
 
     const bool saved = navigation_->SavePoseLocation(name, robot_pose);
 
     if (!saved) {
       publishFeedback(gh, SaveLocState::FAILED, "pose_save_failed");
-      return {false, "FAILED", "not_saved:" + name};
+      return {false, "FAILED", "not_saved:" + name, ErrorCode::NAVIGATION_FAILED};
     }
 
     publishFeedback(
@@ -148,17 +147,21 @@ Result SaveLoc::run(const std::string &location_name,
 
     if (!moveForward(kInitMoveDistanceM, kInitMoveSpeedMs, gh)) {
       hardware_->MoveBase(0.0, 0.0, 0.0);
+      if (executor_tools::isGoalCancelled(gh)) {
+        publishFeedback(gh, SaveLocState::FAILED, "goal_cancelled");
+        return {false, "FAILED", "goal_cancelled", ErrorCode::CANCELLED};
+      }
       publishFeedback(
           gh,
           SaveLocState::FAILED,
           "kitchen_bar_move_failed");
-      return {false, "FAILED", "kitchen_bar_move_failed"};
+      return {false, "FAILED", "kitchen_bar_move_failed", ErrorCode::HARDWARE_ERROR};
     }
 
     hardware_->MoveBase(0.0, 0.0, 0.0);
 
     publishFeedback(gh, SaveLocState::SUCCESS, name);
-    return {true, "SUCCESS", "saved:" + name};
+    return {true, "SUCCESS", "saved:" + name, ErrorCode::NONE};
 
     if (saved) {
       publishFeedback(gh, SaveLocState::SUCCESS, name);
@@ -193,29 +196,29 @@ Result SaveLoc::run(const std::string &location_name,
           ex.what());
 
       publishFeedback(gh, SaveLocState::FAILED, "tf_lookup_failed");
-      return {false, "FAILED", "not_saved:tf_lookup_failed"};
+      return {false, "FAILED", "not_saved:tf_lookup_failed", ErrorCode::TF_ERROR};
     }
 
     const bool saved = navigation_->SavePoseLocation(name, robot_pose);
 
     if (saved) {
       publishFeedback(gh, SaveLocState::SUCCESS, name);
-      return {true, "SUCCESS", "saved:" + name};
+      return {true, "SUCCESS", "saved:" + name, ErrorCode::NONE};
     }
 
     publishFeedback(gh, SaveLocState::FAILED, "pose_save_failed");
-    return {false, "FAILED", "not_saved:" + name};
+    return {false, "FAILED", "not_saved:" + name, ErrorCode::NAVIGATION_FAILED};
   }
 
   // ── CASO C: UBICACIÓN ESTÁNDAR (AddLocation ordinario) ───────────
   const bool saved = navigation_->AddLocation(name);
   if (saved) {
     publishFeedback(gh, SaveLocState::SUCCESS, name);
-    return {true, "SUCCESS", "saved:" + name};
+    return {true, "SUCCESS", "saved:" + name, ErrorCode::NONE};
   }
 
   publishFeedback(gh, SaveLocState::FAILED, name);
-  return {false, "FAILED", "not_saved:" + name};
+  return {false, "FAILED", "not_saved:" + name, ErrorCode::NAVIGATION_FAILED};
 }
 
 bool SaveLoc::moveForward(double distance_m, double speed_ms,
@@ -234,12 +237,16 @@ bool SaveLoc::moveForward(double distance_m, double speed_ms,
 
   double traveled = 0.0;
   while (traveled < distance_m) {
-    if (!gh || !gh->is_active()) {
+    if (executor_tools::isGoalCancelled(gh)) {
+      hardware_->MoveBase(0.0, 0.0, 0.0);
       return false;
     }
 
     hardware_->MoveBase(speed_ms, 0.0, 0.0);
-    std::this_thread::sleep_for(kControlLoopPeriod);
+    if (!executor_tools::sleepInterruptible(kControlLoopPeriod, gh)) {
+      hardware_->MoveBase(0.0, 0.0, 0.0);
+      return false;
+    }
 
     try {
       auto tf = tf_buffer_->lookupTransform("map", "base_link", tf2::TimePointZero, kTfTimeout);
@@ -281,12 +288,16 @@ bool SaveLoc::rotateInPlace(double angle_rad, double angular_speed_rs,
 
   double accumulated = 0.0;
   while (accumulated < angle_rad) {
-    if (!gh || !gh->is_active()) {
+    if (executor_tools::isGoalCancelled(gh)) {
+      hardware_->MoveBase(0.0, 0.0, 0.0);
       return false;
     }
 
     hardware_->MoveBase(0.0, 0.0, angular_speed_rs);
-    std::this_thread::sleep_for(kControlLoopPeriod);
+    if (!executor_tools::sleepInterruptible(kControlLoopPeriod, gh)) {
+      hardware_->MoveBase(0.0, 0.0, 0.0);
+      return false;
+    }
 
     double yaw;
     try {

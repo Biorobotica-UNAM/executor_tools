@@ -1,4 +1,5 @@
 #include "executor_tools/Check.hpp"
+#include "executor_tools/SkillUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -44,24 +45,24 @@ Check::Check(const rclcpp::Node::SharedPtr&   node,
 Result Check::run(const std::string&                 argument,
                   const std::shared_ptr<GoalHandle>& gh)
 {
-    if (!gh || !gh->is_active())
-        return {false, "FAILED", "goal_handle_inactive"};
+    if (executor_tools::isGoalCancelled(gh))
+        return {false, "FAILED", "goal_handle_inactive", ErrorCode::CANCELLED};
 
     // Check has explicit targets. Door is implemented; container is
     // recognized but not available yet; everything else is rejected early.
     if (isContainerCheckArgument(argument)) {
         publishFeedback(gh, CheckState::FAILED, "check_not_available: " + argument);
-        return {false, "FAILED", "check_not_available: " + argument};
+        return {false, "FAILED", "check_not_available: " + argument, ErrorCode::INVALID_ARGUMENT};
     }
 
     if (!isDoorCheckArgument(argument)) {
         publishFeedback(gh, CheckState::FAILED, "unsupported_check: " + argument);
-        return {false, "FAILED", "unsupported_check: " + argument};
+        return {false, "FAILED", "unsupported_check: " + argument, ErrorCode::INVALID_ARGUMENT};
     }
 
     // Without the hardware facade this is an infrastructure failure, not a closed door.
     if (!hardware_) {
-        return {false, "FAILED", "check_service_failed: hardware_unavailable"};
+        return {false, "FAILED", "check_service_failed: hardware_unavailable", ErrorCode::SERVICE_UNAVAILABLE};
     }
 
     // ── READY ─────────────────────────────────────────────
@@ -78,23 +79,23 @@ Result Check::run(const std::string&                 argument,
     switch (door_state) {
         case Hardware::DoorCheckResult::OPEN:
             publishFeedback(gh, CheckState::SUCCESS, argument);
-            return {true, "SUCCESS", "door_open: " + argument};
+            return {true, "SUCCESS", "door_open: " + argument, ErrorCode::NONE};
 
         case Hardware::DoorCheckResult::CLOSED:
             // A closed door is a valid sensor reading; the supervisor may ask a
             // human to open it and retry this same check.
             publishFeedback(gh, CheckState::FAILED, "door_closed");
-            return {false, "FAILED", "door_closed: " + argument};
+            return {false, "FAILED", "door_closed: " + argument, ErrorCode::DOOR_CLOSED};
 
         case Hardware::DoorCheckResult::SERVICE_FAILED:
             // Service failures should not start the door-wait loop.
             publishFeedback(gh, CheckState::FAILED, "check_service_failed");
-            return {false, "FAILED", "check_service_failed: " + argument};
+            return {false, "FAILED", "check_service_failed: " + argument, ErrorCode::SERVICE_UNAVAILABLE};
     }
 
     // Defensive fallback for future enum values.
     publishFeedback(gh, CheckState::FAILED, "unknown_door_state");
-    return {false, "FAILED", "check_service_failed: unknown_door_state"};
+    return {false, "FAILED", "check_service_failed: unknown_door_state", ErrorCode::UNKNOWN_ERROR};
 }
 
 // =========================================================
